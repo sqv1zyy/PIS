@@ -390,8 +390,8 @@ class PatentApplicationService:
         if target_revision is None:
             return SubmitResult(is_success=False, error_message="Открытый запрос на доработку не найден.")
 
-        today = current_date or date.today()
-        deadline_info = PatentRulesPolicy.calculate_deadline(command.updated_entry_date, today)
+        reference_date = app.submitted_at.date() if app.submitted_at else (current_date or date.today())
+        deadline_info = PatentRulesPolicy.calculate_deadline(command.updated_entry_date, reference_date)
         bundle = app.resubmit_with_revision(
             revision_request=target_revision,
             command=command,

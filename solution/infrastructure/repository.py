@@ -535,10 +535,21 @@ class PatentRepository:
                 payment = bundle.updated_payment
                 if app.current_status == ApplicationStatus.SUBMITTED and payment.active_application_id is None:
                     payment.bind_to_application(app.id)
-                self.conn.execute(
-                    "UPDATE ndfl_payments SET active_application_id = ? WHERE id = ?",
-                    (payment.active_application_id, payment.id),
-                )
+                    cur = self.conn.execute(
+                        """
+                        UPDATE ndfl_payments
+                        SET active_application_id = ?
+                        WHERE id = ? AND payment_status = 'CONFIRMED' AND active_application_id IS NULL
+                        """,
+                        (payment.active_application_id, payment.id),
+                    )
+                    if cur.rowcount != 1:
+                        raise ValueError("Платёж НДФЛ уже используется другим активным заявлением.")
+                else:
+                    self.conn.execute(
+                        "UPDATE ndfl_payments SET active_application_id = ? WHERE id = ?",
+                        (payment.active_application_id, payment.id),
+                    )
 
             if bundle.revision_request is not None:
                 rev = bundle.revision_request
