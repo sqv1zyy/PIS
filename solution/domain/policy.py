@@ -83,11 +83,15 @@ class ApplicationValidator:
         if not command.passport_series.strip() or not command.passport_number.strip():
             errors.append("Укажите серию и номер паспорта.")
 
-        provided_types = {doc.doc_type for doc in command.documents if doc.file_name.strip()}
+        provided_types = {
+            doc.doc_type
+            for doc in command.documents
+            if doc.file_name.strip() and len(doc.content) > 0
+        }
         missing = [doc_type.value for doc_type in sorted(REQUIRED_DOC_TYPES, key=lambda x: x.value)
                    if doc_type not in provided_types]
         if missing:
-            errors.append("Отсутствуют обязательные документы: " + ", ".join(missing) + ".")
+            errors.append("Отсутствуют обязательные документы (или загружены пустые файлы): " + ", ".join(missing) + ".")
 
         return ValidationResult(is_valid=not errors, field_errors=errors)
 
@@ -100,4 +104,8 @@ class ApplicationValidator:
             errors.append("Адрес пребывания не может быть пустым.")
         if not command.updated_passport_series.strip() or not command.updated_passport_number.strip():
             errors.append("Серия и номер паспорта обязательны.")
+        for doc in command.new_documents:
+            if not doc.file_name.strip() or len(doc.content) == 0:
+                errors.append("Загружаемый при доработке документ не должен быть пустым.")
+                break
         return ValidationResult(is_valid=not errors, field_errors=errors)

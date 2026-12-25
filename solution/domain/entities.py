@@ -109,7 +109,7 @@ class RegisterNdflPaymentCommand:
 class NewDocument:
     doc_type: DocumentType
     file_name: str
-    content: str = ""
+    content: bytes = b""
 
 
 @dataclass
@@ -218,6 +218,7 @@ class ApplicationDocument:
     file_url: str
     is_verified: bool
     uploaded_at: datetime
+    file_content: bytes = b""
 
     def mark_verified(self, verified: bool) -> None:
         self.is_verified = verified
@@ -381,9 +382,10 @@ class PatentApplication:
                 revision_request_id=None,
                 doc_type=doc.doc_type,
                 file_name=doc.file_name,
-                file_url=f"/uploads/{doc.file_name}",
+                file_url="",
                 is_verified=False,
                 uploaded_at=now,
+                file_content=doc.content if isinstance(doc.content, bytes) else doc.content.encode("utf-8"),
             )
             for doc in command.documents
         ]
@@ -478,9 +480,10 @@ class PatentApplication:
                 revision_request_id=revision_request.id,
                 doc_type=doc.doc_type,
                 file_name=doc.file_name,
-                file_url=f"/uploads/{doc.file_name}",
+                file_url="",
                 is_verified=False,
                 uploaded_at=now,
+                file_content=doc.content if isinstance(doc.content, bytes) else doc.content.encode("utf-8"),
             )
             for doc in command.new_documents
         ]

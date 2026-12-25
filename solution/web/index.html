@@ -575,7 +575,9 @@
           <div class="field"><label>Адрес пребывания</label><input id="regAddress" value="г. Тюмень, ул. Ленина, д. 10, кв. 5" /></div>
         </div>
         <label class="check-row"><input type="checkbox" id="regHqs" /> Высококвалифицированный специалист (ВКС)</label>
+        <label class="check-row"><input type="checkbox" id="regHqsFamily" /> Член семьи ВКС</label>
         <label class="check-row"><input type="checkbox" id="regRes" /> Участник программы переселения</label>
+        <label class="check-row"><input type="checkbox" id="regResFamily" /> Член семьи участника программы переселения</label>
 
         <div class="screen-buttons-container">
           <button class="btn--primary" onclick="register()">Зарегистрироваться</button>
@@ -750,14 +752,14 @@
           </div>
           <hr class="divider" />
           <div class="two-col">
-            <div class="field"><label>Перевод паспорта</label><input id="docPass" value="passport_translation.pdf" /></div>
-            <div class="field"><label>Миграционная карта</label><input id="docMigr" value="migration_card.pdf" /></div>
+            <div class="field"><label>Перевод паспорта</label><input id="docPass" type="file" /></div>
+            <div class="field"><label>Миграционная карта</label><input id="docMigr" type="file" /></div>
           </div>
           <div class="two-col">
-            <div class="field"><label>Медицинское заключение</label><input id="docMed" value="medical_cert.pdf" /></div>
-            <div class="field"><label>Сертификат русского языка</label><input id="docLang" value="language_cert.pdf" /></div>
+            <div class="field"><label>Медицинское заключение</label><input id="docMed" type="file" /></div>
+            <div class="field"><label>Сертификат русского языка</label><input id="docLang" type="file" /></div>
           </div>
-          <div class="field" style="margin-bottom:0;"><label>Банковский документ об оплате НДФЛ</label><input id="docNdfl" value="ndfl_receipt.pdf" /></div>
+          <div class="field" style="margin-bottom:0;"><label>Банковский документ об оплате НДФЛ</label><input id="docNdfl" type="file" /></div>
         </div>
 
         <div class="screen-buttons-container">
@@ -888,7 +890,9 @@
         entry_date: document.getElementById("regEntry").value,
         stay_address: document.getElementById("regAddress").value,
         is_hqs: document.getElementById("regHqs").checked,
-        is_resettlement: document.getElementById("regRes").checked
+        is_hqs_family: document.getElementById("regHqsFamily").checked,
+        is_resettlement: document.getElementById("regRes").checked,
+        is_resettlement_family: document.getElementById("regResFamily").checked
       });
       token = res.session_token;
       localStorage.setItem("pis_token", token);
@@ -1030,20 +1034,30 @@
       ? apps.map(item => {
           const a = item.application;
           const openRev = item.revision_requests.find(r => !r.is_resolved);
+          const revDivOptions = divisions.map(d =>
+            `<option value="${d.id}" ${d.id === a.division_id ? "selected" : ""}>${d.division_type}: ${d.name} (${d.address})</option>`
+          ).join("");
           const revBlock = (a.current_status === "NEEDS_REVISION" && openRev) ? `
             <div class="plate-warning" style="margin-top:16px;">
               <strong>Замечания инспектора к доработке</strong>
               ${openRev.required_changes}
               <div style="margin-top:14px;">
+                <div class="field"><label>Подразделение МВД или ПВС</label><select id="revDiv_${a.id}">${revDivOptions}</select></div>
                 <div class="two-col">
-                  <div class="field"><label>Дата въезда в РФ</label><input id="revEntry_${a.id}" type="date" value="${a.entry_date}" /></div>
+                  <div class="field"><label>Серия паспорта</label><input id="revSeries_${a.id}" value="${a.passport_series}" /></div>
                   <div class="field"><label>Номер паспорта</label><input id="revPass_${a.id}" value="${a.passport_number}" /></div>
                 </div>
-                <div class="field"><label>Адрес пребывания</label><input id="revAddr_${a.id}" value="${a.stay_address}" /></div>
-                <div class="field"><label>Обновлённый скан</label><input id="revFile_${a.id}" value="corrected_scan.pdf" /></div>
-                <button class="btn--primary" onclick="submitRevision(${a.id}, ${openRev.id}, ${a.division_id}, '${a.passport_series}')">Отправить исправления</button>
+                <div class="two-col">
+                  <div class="field"><label>Дата въезда в РФ</label><input id="revEntry_${a.id}" type="date" value="${a.entry_date}" /></div>
+                  <div class="field"><label>Адрес пребывания</label><input id="revAddr_${a.id}" value="${a.stay_address}" /></div>
+                </div>
+                <div class="field"><label>Обновлённый скан (перевод паспорта)</label><input id="revFile_${a.id}" type="file" /></div>
+                <button class="btn--primary" onclick="submitRevision(${a.id}, ${openRev.id})">Отправить исправления</button>
               </div>
             </div>` : "";
+          const docsHtml = item.documents.map(d =>
+            `<a href="/api/documents/${d.id}?token=${encodeURIComponent(token)}" target="_blank">${d.doc_type}: ${d.file_name}</a>`
+          ).join(", ");
           const histHtml = item.history.map(h =>
             `<li><span style="color:var(--color-secondary)">${h.changed_at.slice(0, 19).replace("T", " ")}</span> — <b>${h.new_status}</b>: ${h.comment}</li>`
           ).join("");
@@ -1059,6 +1073,7 @@
             <div class="info-list-group-item"><div class="info-list-subtitle">Подразделение</div><div class="info-list-value">${a.division_type}: ${a.division_address}</div></div>
             <div class="info-list-group-item"><div class="info-list-subtitle">Крайний срок подачи (30 дней)</div><div class="info-list-value">${a.submission_deadline}</div></div>
             <div class="info-list-group-item"><div class="info-list-subtitle">Платёж НДФЛ</div><div class="info-list-value">Платёж #${a.ndfl_payment_id}</div></div>
+            <div class="info-list-group-item"><div class="info-list-subtitle">Документы</div><div class="info-list-value">${docsHtml || "—"}</div></div>
             ${a.decision_comment ? `<div class="info-list-group-item"><div class="info-list-subtitle">Комментарий по решению</div><div class="info-list-value">${a.decision_comment}</div></div>` : ""}
             ${revBlock}
             <div class="info-list-subtitle" style="margin-top:14px;">История статусов</div>
@@ -1078,6 +1093,8 @@
             </div>
             <hr class="divider" />
             <div class="info-list-group-item"><div class="info-list-subtitle">Владелец</div><div class="info-list-value"><b>${p.full_name}</b></div></div>
+            <div class="info-list-group-item"><div class="info-list-subtitle">Дата рождения</div><div class="info-list-value">${p.birth_date}</div></div>
+            <div class="info-list-group-item"><div class="info-list-subtitle">Гражданство</div><div class="info-list-value">${p.citizenship}</div></div>
             <div class="info-list-group-item"><div class="info-list-subtitle">Паспортные данные</div><div class="info-list-value">${p.passport_data}</div></div>
             <div class="info-list-group-item"><div class="info-list-subtitle">Срок явки за патентом (45 дней)</div><div class="info-list-value">${p.pickup_deadline}</div></div>
             <hr class="divider" />
@@ -1127,8 +1144,41 @@
     } catch (e) { notify(e.message, "err"); }
   }
 
+  function readFilePayload(inputId, required = true) {
+    return new Promise((resolve, reject) => {
+      const el = document.getElementById(inputId);
+      const file = el && el.files && el.files[0];
+      if (!file) {
+        if (required) {
+          reject(new Error("Выберите файл для каждого обязательного документа."));
+        } else {
+          resolve(null);
+        }
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || "");
+        const commaIdx = result.indexOf(",");
+        resolve({
+          file_name: file.name,
+          content_base64: commaIdx >= 0 ? result.slice(commaIdx + 1) : result
+        });
+      };
+      reader.onerror = () => reject(new Error(`Не удалось прочитать файл ${file.name}.`));
+      reader.readAsDataURL(file);
+    });
+  }
+
   async function submitApplication() {
     try {
+      const [docPass, docMigr, docMed, docLang, docNdfl] = await Promise.all([
+        readFilePayload("docPass", true),
+        readFilePayload("docMigr", true),
+        readFilePayload("docMed", true),
+        readFilePayload("docLang", true),
+        readFilePayload("docNdfl", true)
+      ]);
       const res = await api("/api/applicant/applications", "POST", {
         payment_id: parseInt(document.getElementById("appPaymentId").value, 10),
         division_id: parseInt(document.getElementById("appDivisionId").value, 10),
@@ -1137,11 +1187,11 @@
         passport_series: document.getElementById("appSeries").value,
         passport_number: document.getElementById("appNumber").value,
         documents: [
-          { doc_type: "PASSPORT_TRANSLATION", file_name: document.getElementById("docPass").value },
-          { doc_type: "MIGRATION_CARD", file_name: document.getElementById("docMigr").value },
-          { doc_type: "MEDICAL_CERTIFICATE", file_name: document.getElementById("docMed").value },
-          { doc_type: "LANGUAGE_CERTIFICATE", file_name: document.getElementById("docLang").value },
-          { doc_type: "NDFL_RECEIPT", file_name: document.getElementById("docNdfl").value }
+          { doc_type: "PASSPORT_TRANSLATION", ...docPass },
+          { doc_type: "MIGRATION_CARD", ...docMigr },
+          { doc_type: "MEDICAL_CERTIFICATE", ...docMed },
+          { doc_type: "LANGUAGE_CERTIFICATE", ...docLang },
+          { doc_type: "NDFL_RECEIPT", ...docNdfl }
         ]
       });
       showApplicantView("apps");
@@ -1149,18 +1199,19 @@
     } catch (e) { notify(e.message, "err"); }
   }
 
-  async function submitRevision(appId, revId, divisionId, series) {
+  async function submitRevision(appId, revId) {
     try {
+      const newDoc = await readFilePayload(`revFile_${appId}`, false);
       const res = await api("/api/applicant/revisions", "POST", {
         application_id: appId,
         revision_request_id: revId,
-        updated_division_id: divisionId,
+        updated_division_id: parseInt(document.getElementById(`revDiv_${appId}`).value, 10),
         updated_entry_date: document.getElementById(`revEntry_${appId}`).value,
         updated_stay_address: document.getElementById(`revAddr_${appId}`).value,
-        updated_passport_series: series,
+        updated_passport_series: document.getElementById(`revSeries_${appId}`).value,
         updated_passport_number: document.getElementById(`revPass_${appId}`).value,
         applicant_comment: "Обновлены поля анкеты и документы",
-        new_documents: [{ doc_type: "PASSPORT_TRANSLATION", file_name: document.getElementById(`revFile_${appId}`).value }]
+        new_documents: newDoc ? [{ doc_type: "PASSPORT_TRANSLATION", ...newDoc }] : []
       });
       notify(`Исправления по заявлению №${appId} отправлены (${res.status}).`, "ok");
       await loadApplicantData();
@@ -1224,8 +1275,12 @@
         <strong>Выдан патент ${card.patent.series} ${card.patent.number}</strong>
         Срок явки до ${card.patent.pickup_deadline}.
         ${card.patent.picked_up_at
-          ? `Выдан очно ${card.patent.picked_up_at.slice(0, 10)} (сверка пройдена).`
-          : `<div style="margin-top:12px;"><button class="btn--primary" onclick="recordPickup(${card.patent.id}, ${a.id})">Зафиксировать очную выдачу и сверку</button></div>`}
+          ? `Выдан очно ${card.patent.picked_up_at.slice(0, 10)} (сверка: ${card.patent.is_verified_by_applicant ? "личность подтверждена" : "не подтверждена"}, данные: ${card.patent.is_data_correct ? "корректны" : "есть расхождения"}).`
+          : `<div style="margin-top:12px;">
+              <label class="check-row"><input type="checkbox" id="pickupVerified_${card.patent.id}" checked /> Заявитель подтвердил личность и ознакомлен с бланком</label>
+              <label class="check-row"><input type="checkbox" id="pickupCorrect_${card.patent.id}" checked /> Персональные данные в патенте корректны (опечаток нет)</label>
+              <button class="btn--primary" style="margin-top:8px;" onclick="recordPickup(${card.patent.id}, ${a.id})">Зафиксировать очную выдачу и сверку</button>
+            </div>`}
       </div>` : "";
     box.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;">
@@ -1236,7 +1291,7 @@
       <div class="info-list-group-item"><div class="info-list-subtitle">Заявитель</div><div class="info-list-value"><b>${card.applicant_profile.full_name}</b> (${card.applicant_profile.citizenship})</div></div>
       <div class="info-list-group-item"><div class="info-list-subtitle">Паспорт и адрес пребывания</div><div class="info-list-value">${a.passport_series} ${a.passport_number} · ${a.stay_address}</div></div>
       <div class="info-list-group-item"><div class="info-list-subtitle">Платёж НДФЛ</div><div class="info-list-value">#${card.payment.id} (${card.payment.receipt_number}, ${card.payment.amount} ₽)</div></div>
-      <div class="info-list-group-item"><div class="info-list-subtitle">Документы</div><div class="info-list-value">${card.documents.map(d => `${d.doc_type}: ${d.file_name}`).join(", ")}</div></div>
+      <div class="info-list-group-item"><div class="info-list-subtitle">Документы</div><div class="info-list-value">${card.documents.map(d => `<a href="/api/documents/${d.id}?token=${encodeURIComponent(token)}" target="_blank">${d.doc_type}: ${d.file_name}</a>`).join(", ")}</div></div>
       <div class="btn-row">
         ${a.current_status === "SUBMITTED" ? `<button class="btn--primary" onclick="officerAction('/api/officer/start-review', {application_id: ${a.id}})">Взять в работу</button>` : ""}
         ${a.current_status === "UNDER_REVIEW" ? `
@@ -1261,7 +1316,13 @@
 
   async function recordPickup(patentId, appId) {
     try {
-      const res = await api("/api/officer/pickup", "POST", { patent_id: patentId, is_verified_by_applicant: true, is_data_correct: true });
+      const isVerified = document.getElementById(`pickupVerified_${patentId}`).checked;
+      const isCorrect = document.getElementById(`pickupCorrect_${patentId}`).checked;
+      const res = await api("/api/officer/pickup", "POST", {
+        patent_id: patentId,
+        is_verified_by_applicant: isVerified,
+        is_data_correct: isCorrect
+      });
       notify(res.message, "ok");
       await loadOfficerData();
       await openOfficerCard(appId);

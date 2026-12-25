@@ -158,6 +158,7 @@ class PatentRepository:
                 doc_type TEXT NOT NULL,
                 file_name TEXT NOT NULL,
                 file_url TEXT NOT NULL,
+                file_content BLOB NOT NULL DEFAULT X'',
                 is_verified INTEGER NOT NULL DEFAULT 0,
                 uploaded_at TEXT NOT NULL
             );
@@ -207,6 +208,9 @@ class PatentRepository:
             );
             """
         )
+        cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(application_documents)").fetchall()}
+        if "file_content" not in cols:
+            self.conn.execute("ALTER TABLE application_documents ADD COLUMN file_content BLOB NOT NULL DEFAULT X''")
         self.conn.commit()
 
     def _seed_defaults(self) -> None:
@@ -450,10 +454,22 @@ class PatentRepository:
 
     def get_documents_by_app_id(self, app_id: int) -> List[ApplicationDocument]:
         rows = self.conn.execute(
-            "SELECT * FROM application_documents WHERE application_id = ? ORDER BY id ASC",
+            """
+            SELECT id, application_id, revision_request_id, doc_type, file_name, file_url, is_verified, uploaded_at
+            FROM application_documents
+            WHERE application_id = ?
+            ORDER BY id ASC
+            """,
             (app_id,),
         ).fetchall()
         return [self._row_to_doc(r) for r in rows]
+
+    def get_document_by_id(self, doc_id: int) -> Optional[ApplicationDocument]:
+        row = self.conn.execute(
+            "SELECT * FROM application_documents WHERE id = ?",
+            (doc_id,),
+        ).fetchone()
+        return self._row_to_doc(row, include_content=True) if row else None
 
     def get_history_by_app_id(self, app_id: int) -> List[StatusHistory]:
         rows = self.conn.execute(
@@ -583,8 +599,8 @@ class PatentRepository:
                     """
                     INSERT INTO application_documents (
                         application_id, revision_request_id, doc_type, file_name,
-                        file_url, is_verified, uploaded_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        file_url, file_content, is_verified, uploaded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         doc.application_id,
@@ -592,11 +608,17 @@ class PatentRepository:
                         doc.doc_type.value,
                         doc.file_name,
                         doc.file_url,
+                        sqlite3.Binary(doc.file_content),
                         int(doc.is_verified),
                         doc.uploaded_at.isoformat(),
                     ),
                 )
                 doc.id = cur.lastrowid
+                doc.file_url = f"/api/documents/{doc.id}"
+                self.conn.execute(
+                    "UPDATE application_documents SET file_url = ? WHERE id = ?",
+                    (doc.file_url, doc.id),
+                )
 
             if bundle.history_record is not None:
                 h = bundle.history_record
@@ -838,7 +860,7 @@ class PatentRepository:
         )
 
     @staticmethod
-    def _row_to_doc(r: sqlite3.Row) -> ApplicationDocument:
+    def _row_to_doc(r: sqlite3.Row, include_content: bool = False) -> ApplicationDocument:
         return ApplicationDocument(
             id=r["id"],
             application_id=r["application_id"],
@@ -848,6 +870,7 @@ class PatentRepository:
             file_url=r["file_url"],
             is_verified=bool(r["is_verified"]),
             uploaded_at=datetime.fromisoformat(r["uploaded_at"]),
+            file_content=bytes(r["file_content"]) if include_content else b"",
         )
 
     @staticmethod

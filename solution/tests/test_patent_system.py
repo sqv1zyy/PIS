@@ -26,11 +26,11 @@ from solution.web.server import PatentAppContext
 
 def _make_full_documents() -> list[NewDocument]:
     return [
-        NewDocument(DocumentType.PASSPORT_TRANSLATION, "passport_trans.pdf"),
-        NewDocument(DocumentType.MIGRATION_CARD, "migration_card.pdf"),
-        NewDocument(DocumentType.MEDICAL_CERTIFICATE, "medical.pdf"),
-        NewDocument(DocumentType.LANGUAGE_CERTIFICATE, "language.pdf"),
-        NewDocument(DocumentType.NDFL_RECEIPT, "ndfl_receipt.pdf"),
+        NewDocument(DocumentType.PASSPORT_TRANSLATION, "passport_trans.pdf", b"%PDF-1.4 passport translation"),
+        NewDocument(DocumentType.MIGRATION_CARD, "migration_card.pdf", b"%PDF-1.4 migration card"),
+        NewDocument(DocumentType.MEDICAL_CERTIFICATE, "medical.pdf", b"%PDF-1.4 medical certificate"),
+        NewDocument(DocumentType.LANGUAGE_CERTIFICATE, "language.pdf", b"%PDF-1.4 language certificate"),
+        NewDocument(DocumentType.NDFL_RECEIPT, "ndfl_receipt.pdf", b"%PDF-1.4 ndfl receipt"),
     ]
 
 
@@ -135,7 +135,13 @@ class PatentSystemWorkflowTests(unittest.TestCase):
                 updated_passport_series="FA",
                 updated_passport_number="7654321",
                 applicant_comment="Исправил адрес и паспорт",
-                new_documents=[NewDocument(DocumentType.PASSPORT_TRANSLATION, "passport_hd.pdf")],
+                new_documents=[
+                    NewDocument(
+                        DocumentType.PASSPORT_TRANSLATION,
+                        "passport_hd.pdf",
+                        b"%PDF-1.4 updated passport hd",
+                    )
+                ],
             ),
         )
         self.assertTrue(resub.is_success, resub.error_message)
@@ -144,6 +150,12 @@ class PatentSystemWorkflowTests(unittest.TestCase):
         self.assertEqual(updated_app.stay_address, "г. Тюмень, ул. Республики, д. 25")
         self.assertEqual(updated_app.passport_number, "7654321")
         self.assertEqual(updated_app.current_status, ApplicationStatus.SUBMITTED)
+        docs = self.ctx.repo.get_documents_by_app_id(app_id)
+        self.assertEqual(len(docs), 6)
+        stored_doc = self.ctx.repo.get_document_by_id(docs[-1].id)  # type: ignore[arg-type]
+        self.assertIsNotNone(stored_doc)
+        self.assertEqual(stored_doc.file_url, f"/api/documents/{docs[-1].id}")
+        self.assertEqual(stored_doc.file_content, b"%PDF-1.4 updated passport hd")
 
         # Повторное рассмотрение -> Одобрение -> Выпуск патента (срок 45 дней от обновлённой даты въезда)
         self.assertTrue(self.ctx.officer_controller.start_review(off_token, app_id).is_success)

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import mimetypes
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime, timezone
 from enum import Enum
@@ -10,7 +12,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from solution.application.controllers import AuthController, OfficerController, PatentController
 from solution.application.services import (
@@ -38,7 +40,9 @@ def _to_jsonable(value: Any) -> Any:
     if isinstance(value, (date, datetime)):
         return value.isoformat()
     if is_dataclass(value):
-        return {k: _to_jsonable(v) for k, v in asdict(value).items()}
+        return {k: _to_jsonable(v) for k, v in asdict(value).items() if k != "file_content"}
+    if isinstance(value, bytes):
+        return len(value)
     if isinstance(value, dict):
         return {k: _to_jsonable(v) for k, v in value.items()}
     if isinstance(value, list):
@@ -77,11 +81,17 @@ def create_handler_class(ctx: PatentAppContext):
             raw = self.rfile.read(length) if length > 0 else b"{}"
             return json.loads(raw.decode("utf-8"))
 
-        def _get_token(self) -> str:
+        def _get_token(self, query: str = "") -> str:
             auth_header = self.headers.get("Authorization", "")
             if auth_header.startswith("Bearer "):
                 return auth_header[7:].strip()
-            return auth_header.strip()
+            if auth_header.strip():
+                return auth_header.strip()
+            if query:
+                params = parse_qs(query)
+                if "token" in params and params["token"]:
+                    return params["token"][0].strip()
+            return ""
 
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
@@ -100,7 +110,37 @@ def create_handler_class(ctx: PatentAppContext):
                     self._send_json(HTTPStatus.OK, ctx.patent_controller.list_divisions())
                     return
 
-                token = self._get_token()
+                token = self._get_token(parsed.query)
+                if path.startswith("/api/documents/"):
+                    doc_id = int(path.rsplit("/", 1)[-1])
+                    doc = ctx.repo.get_document_by_id(doc_id)
+                    if doc is None or doc.application_id is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Документ не найден"})
+                        return
+                    app = ctx.repo.get_by_id(doc.application_id)
+                    if app is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Заявление документа не найдено"})
+                        return
+                    auth_app = ctx.auth_service.require_applicant(token)
+                    auth_off = ctx.auth_service.require_officer(token)
+                    allowed = False
+                    if auth_app.is_success and auth_app.user_id == app.applicant_id:
+                        allowed = True
+                    elif auth_off.is_success and auth_off.user_id is not None:
+                        officer = ctx.repo.find_officer_by_id(auth_off.user_id)
+                        if officer is not None and officer.division_id == app.division_id:
+                            allowed = True
+                    if not allowed:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "Доступ к документу запрещён"})
+                        return
+                    mime, _ = mimetypes.guess_type(doc.file_name)
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", mime or "application/octet-stream")
+                    self.send_header("Content-Disposition", f"inline; filename*=UTF-8''{quote(doc.file_name)}")
+                    self.send_header("Content-Length", str(len(doc.file_content)))
+                    self.end_headers()
+                    self.wfile.write(doc.file_content)
+                    return
                 if path == "/api/me":
                     auth_app = ctx.auth_service.require_applicant(token)
                     auth_off = ctx.auth_service.require_officer(token)
@@ -153,7 +193,37 @@ def create_handler_class(ctx: PatentAppContext):
             path = parsed.path
             try:
                 data = self._read_json_body()
-                token = self._get_token()
+                token = self._get_token(parsed.query)
+                if path.startswith("/api/documents/"):
+                    doc_id = int(path.rsplit("/", 1)[-1])
+                    doc = ctx.repo.get_document_by_id(doc_id)
+                    if doc is None or doc.application_id is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Документ не найден"})
+                        return
+                    app = ctx.repo.get_by_id(doc.application_id)
+                    if app is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Заявление документа не найдено"})
+                        return
+                    auth_app = ctx.auth_service.require_applicant(token)
+                    auth_off = ctx.auth_service.require_officer(token)
+                    allowed = False
+                    if auth_app.is_success and auth_app.user_id == app.applicant_id:
+                        allowed = True
+                    elif auth_off.is_success and auth_off.user_id is not None:
+                        officer = ctx.repo.find_officer_by_id(auth_off.user_id)
+                        if officer is not None and officer.division_id == app.division_id:
+                            allowed = True
+                    if not allowed:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "Доступ к документу запрещён"})
+                        return
+                    mime, _ = mimetypes.guess_type(doc.file_name)
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", mime or "application/octet-stream")
+                    self.send_header("Content-Disposition", f"inline; filename*=UTF-8''{quote(doc.file_name)}")
+                    self.send_header("Content-Length", str(len(doc.file_content)))
+                    self.end_headers()
+                    self.wfile.write(doc.file_content)
+                    return
 
                 if path == "/api/auth/request-sms":
                     res = ctx.auth_controller.request_sms_code(data.get("phone", ""))
@@ -199,7 +269,13 @@ def create_handler_class(ctx: PatentAppContext):
 
                 if path == "/api/applicant/applications":
                     docs = [
-                        NewDocument(doc_type=DocumentType(d["doc_type"]), file_name=d["file_name"])
+                        NewDocument(
+                            doc_type=DocumentType(d["doc_type"]),
+                            file_name=d["file_name"],
+                            content=base64.b64decode(d["content_base64"], validate=True)
+                            if d.get("content_base64")
+                            else b"",
+                        )
                         for d in data.get("documents", [])
                     ]
                     cmd = SubmitApplicationCommand(
@@ -219,7 +295,13 @@ def create_handler_class(ctx: PatentAppContext):
 
                 if path == "/api/applicant/revisions":
                     docs = [
-                        NewDocument(doc_type=DocumentType(d["doc_type"]), file_name=d["file_name"])
+                        NewDocument(
+                            doc_type=DocumentType(d["doc_type"]),
+                            file_name=d["file_name"],
+                            content=base64.b64decode(d["content_base64"], validate=True)
+                            if d.get("content_base64")
+                            else b"",
+                        )
                         for d in data.get("new_documents", [])
                     ]
                     cmd = SubmitRevisionCommand(
