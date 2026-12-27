@@ -1,0 +1,38 @@
+<div class="card">
+  <div class="actions" style="margin-top:0; margin-bottom:12px;">
+    <a class="btn btn-secondary btn-sm" href="/officer">Назад к очереди</a>
+    <span class="badge badge-{{STATUS_CLASS}}">{{STATUS}}</span>
+    {{OVERDUE_BADGE}}
+  </div>
+  <h1>Заявление #{{APP_ID}}</h1>
+  <div class="kv-grid">
+    <div class="kv-box"><div class="kv-label">Заявитель</div><div class="kv-value">{{FULL_NAME}}</div></div>
+    <div class="kv-box"><div class="kv-label">Гражданство</div><div class="kv-value">{{CITIZENSHIP}}</div></div>
+    <div class="kv-box"><div class="kv-label">Паспорт</div><div class="kv-value">{{PASSPORT}}</div></div>
+    <div class="kv-box"><div class="kv-label">Дата въезда</div><div class="kv-value">{{ENTRY_DATE}}</div></div>
+    <div class="kv-box"><div class="kv-label">Срок подачи</div><div class="kv-value">{{DUE_DATE}}</div></div>
+    <div class="kv-box"><div class="kv-label">Адрес пребывания</div><div class="kv-value">{{STAY_ADDRESS}}</div></div>
+    <div class="kv-box"><div class="kv-label">Платеж НДФЛ</div><div class="kv-value">{{PAYMENT_INFO}}</div></div>
+    <div class="kv-box"><div class="kv-label">Подразделение</div><div class="kv-value">{{DIVISION_ADDRESS}}</div></div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Приложенные документы и проверка</h2>
+  {{DOCUMENTS_BLOCK}}
+</div>
+
+<div class="card">
+  <h2>Действия сотрудника</h2>
+  {{DECISIONS_BLOCK}}
+</div>
+
+<div class="card">
+  <h2>Патент и очная выдача (п. 6.3)</h2>
+  {{PATENT_BLOCK}}
+</div>
+
+<div class="card">
+  <h2>История статусов</h2>
+  {{HISTORY_BLOCK}}
+</div>

@@ -1,26 +1,17 @@
-"""Предметные правила (раздел 6 дорожной карты) и формальная валидация."""
-
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import List
 
 from solution.domain.entities import (
     DeadlineInfo,
+    Division,
     EligibilityResult,
-    RegisterNdflPaymentCommand,
+    InitiateNdflPaymentCommand,
+    PatentRulesConfig,
     SubmitApplicationCommand,
     SubmitRevisionCommand,
     User,
 )
-from solution.domain.enums import DocumentType
-
-REQUIRED_DOC_TYPES = {
-    DocumentType.PASSPORT_TRANSLATION,
-    DocumentType.MIGRATION_CARD,
-    DocumentType.MEDICAL_CERTIFICATE,
-    DocumentType.LANGUAGE_CERTIFICATE,
-    DocumentType.NDFL_RECEIPT,
-}
 
 
 @dataclass
@@ -30,56 +21,50 @@ class ValidationResult:
 
 
 class PatentRulesPolicy:
-    """Эксперт предметных правил пунктов 6.1–6.3 дорожной карты."""
+    def __init__(self, config: PatentRulesConfig):
+        self.config = config
 
-    @staticmethod
-    def check_eligibility(profile: User) -> EligibilityResult:
-        if profile.is_eligible_for_patent():
+    def check_eligibility(self, profile: User) -> EligibilityResult:
+        if profile.is_eligible_for_patent(self.config):
             return EligibilityResult(is_applicable=True)
+        countries = ", ".join(sorted(self.config.eligible_citizenships))
         return EligibilityResult(
             is_applicable=False,
             refusal_reason=(
-                "Услуга оформления патента по п. 6.1 применяется только к гражданам "
-                "Азербайджана, Таджикистана, Узбекистана, Молдовы и Украины без статуса "
-                "ВКС и не участвующим в программе переселения соотечественников."
+                f"Услуга оформления патента по п. 6.1 применяется только к гражданам: {countries}, "
+                "без статуса ВКС, членов семей ВКС, участников программы переселения и членов их семей."
             ),
         )
 
-    @staticmethod
-    def calculate_deadline(entry_date: date, current_date: date) -> DeadlineInfo:
-        due_date = entry_date + timedelta(days=30)
+    def calculate_deadline(self, entry_date: date, current_date: date) -> DeadlineInfo:
+        due_date = entry_date + timedelta(days=self.config.submission_deadline_days)
         return DeadlineInfo(due_date=due_date, is_overdue=current_date > due_date)
 
-    @staticmethod
-    def calculate_patent_pickup_deadline(entry_date: date) -> date:
-        return entry_date + timedelta(days=45)
+    def calculate_patent_pickup_deadline(self, entry_date: date) -> date:
+        return entry_date + timedelta(days=self.config.pickup_deadline_days)
 
 
 class ApplicationValidator:
-    """Форматно-логическая проверка квитанций, заявлений и доработок."""
+    def __init__(self, config: PatentRulesConfig):
+        self.config = config
 
     @staticmethod
-    def validate_payment_receipt(command: RegisterNdflPaymentCommand) -> ValidationResult:
+    def validate_payment_initiation(command: InitiateNdflPaymentCommand) -> ValidationResult:
         errors: List[str] = []
         if command.amount <= 0:
             errors.append("Сумма авансового платежа НДФЛ должна быть положительной.")
-        if command.paid_months_count < 1:
-            errors.append("Количество оплаченных месяцев должно быть не меньше 1.")
-        if not command.receipt_number.strip():
-            errors.append("Укажите номер банковской квитанции.")
-        if not command.receipt_file_name.strip():
-            errors.append("Прикрепите файл подтверждающей квитанции.")
+        if command.paid_months_count < 1 or command.paid_months_count > 12:
+            errors.append("Количество оплаченных месяцев должно быть от 1 до 12.")
         return ValidationResult(is_valid=not errors, field_errors=errors)
 
-    @staticmethod
-    def validate(command: SubmitApplicationCommand) -> ValidationResult:
+    def validate(self, command: SubmitApplicationCommand, division: Division) -> ValidationResult:
         errors: List[str] = []
         if command.payment_id <= 0:
-            errors.append("Выберите подтверждённый авансовый платёж НДФЛ.")
-        if command.division_id <= 0 or not command.division_address.strip():
-            errors.append("Выберите подразделение МВД или ФГУП «ПВС» МВД России.")
+            errors.append("Выберите подтвержденный авансовый платеж НДФЛ.")
         if not command.stay_address.strip():
             errors.append("Укажите адрес пребывания в РФ.")
+        elif not division.serves_address(command.stay_address):
+            errors.append("Выбранное подразделение не обслуживает указанный адрес пребывания.")
         if not command.passport_series.strip() or not command.passport_number.strip():
             errors.append("Укажите серию и номер паспорта.")
 
@@ -88,20 +73,23 @@ class ApplicationValidator:
             for doc in command.documents
             if doc.file_name.strip() and len(doc.content) > 0
         }
-        missing = [doc_type.value for doc_type in sorted(REQUIRED_DOC_TYPES, key=lambda x: x.value)
-                   if doc_type not in provided_types]
+        missing = [
+            doc_type.value
+            for doc_type in sorted(self.config.required_doc_types, key=lambda x: x.value)
+            if doc_type not in provided_types
+        ]
         if missing:
-            errors.append("Отсутствуют обязательные документы (или загружены пустые файлы): " + ", ".join(missing) + ".")
+            errors.append("Отсутствуют обязательные документы: " + ", ".join(missing) + ".")
 
         return ValidationResult(is_valid=not errors, field_errors=errors)
 
     @staticmethod
-    def validate_revision(command: SubmitRevisionCommand) -> ValidationResult:
+    def validate_revision(command: SubmitRevisionCommand, division: Division) -> ValidationResult:
         errors: List[str] = []
-        if command.updated_division_id <= 0 or not command.updated_division_address.strip():
-            errors.append("Подразделение подачи должно быть заполнено.")
         if not command.updated_stay_address.strip():
             errors.append("Адрес пребывания не может быть пустым.")
+        elif not division.serves_address(command.updated_stay_address):
+            errors.append("Выбранное подразделение не обслуживает указанный адрес пребывания.")
         if not command.updated_passport_series.strip() or not command.updated_passport_number.strip():
             errors.append("Серия и номер паспорта обязательны.")
         for doc in command.new_documents:

@@ -1,12 +1,10 @@
-"""Контроллеры прикладного уровня (AuthController, PatentController, OfficerController)."""
-
 from __future__ import annotations
 
-from dataclasses import asdict
-from datetime import date, datetime
-from typing import Any, Dict, List
+from datetime import date
+from typing import Any, Dict, List, Optional
 
 from solution.application.services import (
+    AccessCheckView,
     ApplicationCardView,
     ApplicationSummaryView,
     AuthResult,
@@ -15,6 +13,7 @@ from solution.application.services import (
     PatentApplicationService,
     PatentDetailsView,
     PatentOfficerService,
+    PaymentInitiationResult,
     PaymentRegistrationResult,
     RegisterProfileCommand,
     ReviewResult,
@@ -24,11 +23,11 @@ from solution.application.services import (
 )
 from solution.domain.entities import (
     Division,
+    InitiateNdflPaymentCommand,
     NdflPayment,
     Patent,
-    PatentApplication,
-    RegisterNdflPaymentCommand,
     ReportTypoCommand,
+    RevisionRequest,
     StatusHistory,
     SubmitApplicationCommand,
     SubmitRevisionCommand,
@@ -38,8 +37,6 @@ from solution.infrastructure.repository import PatentRepository
 
 
 class AuthController:
-    """Входная точка регистрации и авторизации по номеру телефона и SMS."""
-
     def __init__(self, auth_service: AuthService):
         self.auth_service = auth_service
 
@@ -52,10 +49,11 @@ class AuthController:
     def login(self, phone: str, sms_code: str) -> AuthResult:
         return self.auth_service.login(phone, sms_code)
 
+    def logout(self, session_token: str) -> None:
+        self.auth_service.logout(session_token)
+
 
 class PatentController:
-    """Прикладной контроллер операций заявителя."""
-
     def __init__(
         self,
         auth_service: AuthService,
@@ -66,18 +64,48 @@ class PatentController:
         self.app_service = app_service
         self.repo = repo
 
+    def get_access_check(self, session_token: str) -> AccessCheckView:
+        auth = self.auth_service.require_applicant(session_token)
+        if not auth.is_success or auth.user_id is None:
+            raise PermissionError(auth.error_message)
+        return self.app_service.get_access_check(auth.user_id)
+
     def list_divisions(self) -> List[Division]:
         return self.repo.list_divisions()
 
-    def register_ndfl_payment(
+    def list_divisions_by_stay_address(self, session_token: str, stay_address: str) -> List[Division]:
+        auth = self.auth_service.require_applicant(session_token)
+        if not auth.is_success or auth.user_id is None:
+            raise PermissionError(auth.error_message)
+        return self.repo.find_divisions_by_territory(stay_address)
+
+    def initiate_ndfl_payment(
         self,
         session_token: str,
-        command: RegisterNdflPaymentCommand,
+        command: InitiateNdflPaymentCommand,
+    ) -> PaymentInitiationResult:
+        auth = self.auth_service.require_applicant(session_token)
+        if not auth.is_success or auth.user_id is None:
+            return PaymentInitiationResult(
+                is_success=False,
+                error_message=auth.error_message,
+                error_code=auth.error_code or "UNAUTHORIZED",
+            )
+        return self.app_service.initiate_ndfl_payment(auth.user_id, command)
+
+    def confirm_ndfl_payment(
+        self,
+        session_token: str,
+        payment_id: int,
     ) -> PaymentRegistrationResult:
         auth = self.auth_service.require_applicant(session_token)
         if not auth.is_success or auth.user_id is None:
-            return PaymentRegistrationResult(is_success=False, error_message=auth.error_message)
-        return self.app_service.register_ndfl_payment(auth.user_id, command)
+            return PaymentRegistrationResult(
+                is_success=False,
+                error_message=auth.error_message,
+                error_code=auth.error_code or "UNAUTHORIZED",
+            )
+        return self.app_service.confirm_ndfl_payment(auth.user_id, payment_id)
 
     def get_applicant_payments(self, session_token: str) -> List[NdflPayment]:
         auth = self.auth_service.require_applicant(session_token)
@@ -89,22 +117,39 @@ class PatentController:
         self,
         session_token: str,
         command: SubmitApplicationCommand,
-        current_date: date | None = None,
+        current_date: Optional[date] = None,
     ) -> SubmitResult:
         auth = self.auth_service.require_applicant(session_token)
         if not auth.is_success or auth.user_id is None:
-            return SubmitResult(is_success=False, error_message=auth.error_message)
+            return SubmitResult(
+                is_success=False,
+                error_message=auth.error_message,
+                error_code=auth.error_code or "UNAUTHORIZED",
+            )
         return self.app_service.submit(auth.user_id, command, current_date=current_date)
+
+    def get_open_revision_request(self, session_token: str, app_id: int) -> Optional[RevisionRequest]:
+        auth = self.auth_service.require_applicant(session_token)
+        if not auth.is_success or auth.user_id is None:
+            raise PermissionError(auth.error_message)
+        app = self.repo.get_by_id(app_id)
+        if app is None or app.applicant_id != auth.user_id:
+            raise PermissionError("Заявление не найдено или недоступно.")
+        return self.repo.get_open_revision_request(app_id)
 
     def submit_revision(
         self,
         session_token: str,
         command: SubmitRevisionCommand,
-        current_date: date | None = None,
+        current_date: Optional[date] = None,
     ) -> SubmitResult:
         auth = self.auth_service.require_applicant(session_token)
         if not auth.is_success or auth.user_id is None:
-            return SubmitResult(is_success=False, error_message=auth.error_message)
+            return SubmitResult(
+                is_success=False,
+                error_message=auth.error_message,
+                error_code=auth.error_code or "UNAUTHORIZED",
+            )
         return self.app_service.submit_revision(auth.user_id, command, current_date=current_date)
 
     def get_applicant_applications(self, session_token: str) -> List[Dict[str, Any]]:
@@ -117,10 +162,10 @@ class PatentController:
             items.append(
                 {
                     "application": app,
-                    "documents": self.repo.get_documents_by_app_id(app.id),  # type: ignore[arg-type]
-                    "history": self.repo.get_history_by_app_id(app.id),  # type: ignore[arg-type]
-                    "revision_requests": self.repo.get_revision_requests_by_app_id(app.id),  # type: ignore[arg-type]
-                    "patent": self.repo.get_patent_by_application_id(app.id),  # type: ignore[arg-type]
+                    "documents": self.repo.get_documents_by_app_id(app.id),
+                    "history": self.repo.get_history_by_app_id(app.id),
+                    "revision_requests": self.repo.get_revision_requests_by_app_id(app.id),
+                    "patent": self.repo.get_patent_by_application_id(app.id),
                 }
             )
         return items
@@ -153,13 +198,15 @@ class PatentController:
     def report_typo(self, session_token: str, command: ReportTypoCommand) -> TypoResult:
         auth = self.auth_service.require_applicant(session_token)
         if not auth.is_success or auth.user_id is None:
-            return TypoResult(is_success=False, message=auth.error_message)
+            return TypoResult(
+                is_success=False,
+                message=auth.error_message,
+                error_code=auth.error_code or "UNAUTHORIZED",
+            )
         return self.app_service.report_typo(auth.user_id, command)
 
 
 class OfficerController:
-    """Прикладной контроллер сотрудника МВД / ПВС МВД."""
-
     def __init__(
         self,
         auth_service: AuthService,
@@ -188,30 +235,56 @@ class OfficerController:
     def start_review(self, session_token: str, app_id: int) -> ReviewResult:
         auth = self.auth_service.require_officer(session_token)
         if not auth.is_success or auth.user_id is None:
-            return ReviewResult(is_success=False, message=auth.error_message)
+            return ReviewResult(
+                is_success=False,
+                message=auth.error_message,
+                error_code=auth.error_code or "UNAUTHORIZED",
+            )
         return self.officer_service.start_review(auth.user_id, app_id)
+
+    def set_document_verification(self, session_token: str, doc_id: int, is_verified: bool) -> ReviewResult:
+        auth = self.auth_service.require_officer(session_token)
+        if not auth.is_success or auth.user_id is None:
+            return ReviewResult(
+                is_success=False,
+                message=auth.error_message,
+                error_code=auth.error_code or "UNAUTHORIZED",
+            )
+        return self.officer_service.set_document_verification(auth.user_id, doc_id, is_verified)
 
     def request_revision(self, session_token: str, app_id: int, instructions: str) -> ReviewResult:
         auth = self.auth_service.require_officer(session_token)
         if not auth.is_success or auth.user_id is None:
-            return ReviewResult(is_success=False, message=auth.error_message)
+            return ReviewResult(
+                is_success=False,
+                message=auth.error_message,
+                error_code=auth.error_code or "UNAUTHORIZED",
+            )
         return self.officer_service.request_revision(auth.user_id, app_id, instructions)
 
     def approve_application(
         self,
         session_token: str,
         app_id: int,
-        current_date: date | None = None,
+        current_date: Optional[date] = None,
     ) -> DecisionResult:
         auth = self.auth_service.require_officer(session_token)
         if not auth.is_success or auth.user_id is None:
-            return DecisionResult(is_success=False, message=auth.error_message)
+            return DecisionResult(
+                is_success=False,
+                message=auth.error_message,
+                error_code=auth.error_code or "UNAUTHORIZED",
+            )
         return self.officer_service.approve(auth.user_id, app_id, current_date=current_date)
 
     def reject_application(self, session_token: str, app_id: int, reason: str) -> DecisionResult:
         auth = self.auth_service.require_officer(session_token)
         if not auth.is_success or auth.user_id is None:
-            return DecisionResult(is_success=False, message=auth.error_message)
+            return DecisionResult(
+                is_success=False,
+                message=auth.error_message,
+                error_code=auth.error_code or "UNAUTHORIZED",
+            )
         return self.officer_service.reject(auth.user_id, app_id, reason)
 
     def record_patent_pickup(
@@ -223,7 +296,11 @@ class OfficerController:
     ) -> DecisionResult:
         auth = self.auth_service.require_officer(session_token)
         if not auth.is_success or auth.user_id is None:
-            return DecisionResult(is_success=False, message=auth.error_message)
+            return DecisionResult(
+                is_success=False,
+                message=auth.error_message,
+                error_code=auth.error_code or "UNAUTHORIZED",
+            )
         return self.officer_service.record_patent_pickup(
             auth.user_id, patent_id, is_verified_by_applicant, is_data_correct
         )
@@ -246,5 +323,9 @@ class OfficerController:
     ) -> TypoResult:
         auth = self.auth_service.require_officer(session_token)
         if not auth.is_success or auth.user_id is None:
-            return TypoResult(is_success=False, message=auth.error_message)
+            return TypoResult(
+                is_success=False,
+                message=auth.error_message,
+                error_code=auth.error_code or "UNAUTHORIZED",
+            )
         return self.officer_service.resolve_typo(auth.user_id, typo_id, is_approved, comment)

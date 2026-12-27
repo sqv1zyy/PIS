@@ -1,0 +1,46 @@
+<div class="card">
+  <h1>Доработка заявления #{{APP_ID}}</h1>
+  <div class="alert alert-warn">
+    <strong>Замечания инспектора (запрос #{{REVISION_ID}}):</strong><br>
+    {{REQUIRED_CHANGES}}
+  </div>
+  <form method="post" action="/applications/{{APP_ID}}/revision" enctype="multipart/form-data">
+    <input type="hidden" name="revision_request_id" value="{{REVISION_ID}}">
+    <div class="form-grid">
+      <div class="field form-full">
+        <label for="updated_division_id">Подразделение МВД или ПВС МВД</label>
+        <select id="updated_division_id" name="updated_division_id" required>
+          {{DIVISION_OPTIONS}}
+        </select>
+      </div>
+      <div class="field">
+        <label for="updated_entry_date">Дата въезда</label>
+        <input id="updated_entry_date" name="updated_entry_date" type="date" value="{{ENTRY_DATE}}" required>
+      </div>
+      <div class="field">
+        <label for="updated_stay_address">Адрес пребывания в РФ</label>
+        <input id="updated_stay_address" name="updated_stay_address" type="text" value="{{STAY_ADDRESS}}" required>
+      </div>
+      <div class="field">
+        <label for="updated_passport_series">Серия паспорта</label>
+        <input id="updated_passport_series" name="updated_passport_series" type="text" value="{{PASSPORT_SERIES}}" required>
+      </div>
+      <div class="field">
+        <label for="updated_passport_number">Номер паспорта</label>
+        <input id="updated_passport_number" name="updated_passport_number" type="text" value="{{PASSPORT_NUMBER}}" required>
+      </div>
+      <div class="field form-full">
+        <label for="applicant_comment">Комментарий заявителя</label>
+        <textarea id="applicant_comment" name="applicant_comment" rows="3" placeholder="Опишите внесенные исправления"></textarea>
+      </div>
+    </div>
+
+    <h3>Дополнительные документы (можно приложить несколько)</h3>
+    {{DOC_UPLOAD_ROWS}}
+
+    <div class="actions">
+      <button class="btn btn-primary" type="submit">Отправить исправленное заявление</button>
+      <a class="btn btn-secondary" href="/applicant">Назад</a>
+    </div>
+  </form>
+</div>

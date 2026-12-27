@@ -1,0 +1,20 @@
+<div class="card">
+  <h1>Оплата первого авансового платежа НДФЛ (п. 6.1)</h1>
+  <p class="muted">Создается платежная сессия в учебном банке. После подтверждения оплаты будет сформирована квитанция.</p>
+  <form method="post" action="/payments/new">
+    <div class="form-grid">
+      <div class="field">
+        <label for="amount">Сумма авансового платежа, руб.</label>
+        <input id="amount" name="amount" type="number" step="0.01" min="1" value="6500" required>
+      </div>
+      <div class="field">
+        <label for="paid_months_count">Количество оплачиваемых месяцев</label>
+        <input id="paid_months_count" name="paid_months_count" type="number" min="1" max="12" value="1" required>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn btn-primary" type="submit">Перейти к оплате в банке</button>
+      <a class="btn btn-secondary" href="/applicant">Назад в кабинет</a>
+    </div>
+  </form>
+</div>

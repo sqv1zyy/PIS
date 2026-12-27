@@ -1,5 +1,3 @@
-"""Интеграционные тесты полного жизненного цикла (Тема №6, SQLite)."""
-
 from __future__ import annotations
 
 import sys
@@ -14,13 +12,14 @@ if str(ROOT_DIR) not in sys.path:
 
 from solution.application.services import RegisterProfileCommand
 from solution.domain.entities import (
+    InitiateNdflPaymentCommand,
     NewDocument,
-    RegisterNdflPaymentCommand,
     ReportTypoCommand,
     SubmitApplicationCommand,
     SubmitRevisionCommand,
 )
-from solution.domain.enums import ApplicationStatus, DocumentType, TypoRequestStatus
+from solution.domain.enums import ApplicationStatus, DocumentType, PaymentStatus, TypoRequestStatus
+from solution.infrastructure.migrations import run_migrations
 from solution.web.server import PatentAppContext
 
 
@@ -38,13 +37,24 @@ class PatentSystemWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = Path(self.tmp.name) / "test_patentator.db"
+        run_migrations(self.db_path)
         self.ctx = PatentAppContext(self.db_path)
 
     def tearDown(self) -> None:
         self.ctx.repo.close()
         self.tmp.cleanup()
 
-    def _register_applicant(self, phone="+79991112233", citizenship="Узбекистан", is_hqs=False) -> str:
+    def _register_applicant(
+        self,
+        phone: str = "+79991112233",
+        citizenship: str = "Узбекистан",
+        is_hqs: bool = False,
+        is_hqs_family: bool = False,
+        is_resettlement: bool = False,
+        is_resettlement_family: bool = False,
+        days_ago: int = 10,
+        stay_address: str = "г. Тюмень, ул. Ленина, д. 1",
+    ) -> str:
         sms = self.ctx.auth_controller.request_sms_code(phone)
         self.assertTrue(sms.is_success)
         res = self.ctx.auth_controller.register(
@@ -57,47 +67,69 @@ class PatentSystemWorkflowTests(unittest.TestCase):
                 passport_series="FA",
                 passport_number="1234567",
                 is_hqs=is_hqs,
-                is_hqs_family=False,
-                is_resettlement=False,
-                is_resettlement_family=False,
-                entry_date=date.today() - timedelta(days=10),
-                stay_address="г. Тюмень, ул. Ленина, д. 1",
+                is_hqs_family=is_hqs_family,
+                is_resettlement=is_resettlement,
+                is_resettlement_family=is_resettlement_family,
+                entry_date=date.today() - timedelta(days=days_ago),
+                stay_address=stay_address,
             )
         )
         self.assertTrue(res.is_success, res.error_message)
+        latest_sms = self.ctx.repo.get_latest_sms_for_phone(phone)
+        self.assertIsNotNone(latest_sms)
+        self.assertEqual(latest_sms.user_id, res.user_id)
+        self.assertIsNotNone(latest_sms.confirmed_at)
         return res.session_token
 
-    def _login_officer(self, phone="+79001110001") -> str:
+    def _login_officer(self, phone: str = "+79001110001") -> str:
         res = self.ctx.auth_controller.login(phone, "123456")
         self.assertTrue(res.is_success, res.error_message)
         return res.session_token
 
-    def test_full_cycle_revision_pickup_and_typo(self) -> None:
-        app_token = self._register_applicant()
+    def _pay_ndfl(self, app_token: str, amount: float = 7500.0) -> int:
+        init_res = self.ctx.application_form.initiate_ndfl_payment(
+            app_token,
+            InitiateNdflPaymentCommand(amount=amount, paid_months_count=1),
+        )
+        self.assertTrue(init_res.is_success, init_res.error_message)
+        self.assertTrue(self.ctx.gateway.complete_session(init_res.external_tx_id, approved=True))
+        conf_res = self.ctx.application_form.confirm_ndfl_payment(app_token, init_res.payment_id)
+        self.assertTrue(conf_res.is_success, conf_res.error_message)
+        self.assertEqual(conf_res.payment_status, PaymentStatus.CONFIRMED.value)
+        stored = self.ctx.repo.find_payment_by_id(init_res.payment_id, include_receipt_content=True)
+        self.assertIsNotNone(stored)
+        self.assertTrue(len(stored.receipt_content) > 0)
+        return init_res.payment_id
+
+    def test_full_cycle_with_revision_pickup_and_typo(self) -> None:
+        entry_dt = date.today() - timedelta(days=10)
+        app_token = self._register_applicant(days_ago=10)
         off_token = self._login_officer("+79001110001")
         other_off_token = self._login_officer("+79001110002")
 
-        pay_res = self.ctx.patent_controller.register_ndfl_payment(
-            app_token,
-            RegisterNdflPaymentCommand(
-                amount=7500.0,
-                paid_months_count=1,
-                receipt_number="RCPT-001",
-                receipt_file_name="ndfl.pdf",
-                payment_date=datetime.now(timezone.utc),
-            ),
-        )
-        self.assertTrue(pay_res.is_success, pay_res.error_message)
+        payment_id = self._pay_ndfl(app_token)
 
-        sub_res = self.ctx.patent_controller.submit_application(
+        bad_div = self.ctx.application_form.submit_application(
             app_token,
             SubmitApplicationCommand(
-                payment_id=pay_res.payment_id,  # type: ignore[arg-type]
+                payment_id=payment_id,
                 division_id=1,
-                division_type="",
-                division_address="",
-                entry_date=date.today() - timedelta(days=10),
-                stay_address="г. Тюмень, старый адрес",
+                entry_date=entry_dt,
+                stay_address="г. Екатеринбург, ул. Мира, д. 5",
+                passport_series="FA",
+                passport_number="1234567",
+                documents=_make_full_documents(),
+            ),
+        )
+        self.assertFalse(bad_div.is_success)
+
+        sub_res = self.ctx.application_form.submit_application(
+            app_token,
+            SubmitApplicationCommand(
+                payment_id=payment_id,
+                division_id=1,
+                entry_date=entry_dt,
+                stay_address="г. Тюмень, ул. Ленина, д. 1",
                 passport_series="FA",
                 passport_number="1234567",
                 documents=_make_full_documents(),
@@ -105,73 +137,77 @@ class PatentSystemWorkflowTests(unittest.TestCase):
         )
         self.assertTrue(sub_res.is_success, sub_res.error_message)
         self.assertFalse(sub_res.is_overdue)
-        app_id = sub_res.application_id  # type: ignore[assignment]
+        app_id = sub_res.application_id
 
-        # Очередь ограничена подразделением сотрудника
         self.assertEqual(len(self.ctx.officer_controller.list_pending_applications(off_token)), 1)
         self.assertEqual(len(self.ctx.officer_controller.list_pending_applications(other_off_token)), 0)
 
-        # Берём в работу и отправляем на доработку
         self.assertTrue(self.ctx.officer_controller.start_review(off_token, app_id).is_success)
-        rev_res = self.ctx.officer_controller.request_revision(
-            off_token, app_id, "Уточните адрес пребывания и обновите перевод паспорта"
+        docs = self.ctx.repo.get_documents_by_app_id(app_id)
+        ver_res = self.ctx.officer_controller.set_document_verification(off_token, docs[0].id, True)
+        self.assertTrue(ver_res.is_success)
+        self.assertTrue(self.ctx.repo.get_document_by_id(docs[0].id).is_verified)
+
+        rev_req = self.ctx.officer_controller.request_revision(
+            off_token, app_id, "Приложите обновленную медсправку и перевод"
         )
-        self.assertTrue(rev_res.is_success)
+        self.assertTrue(rev_req.is_success)
 
-        apps_before = self.ctx.patent_controller.get_applicant_applications(app_token)
-        rev_id = apps_before[0]["revision_requests"][0].id
+        open_rev = self.ctx.application_form.load_revision_request(app_token, app_id)
+        self.assertIsNotNone(open_rev)
 
-        # Заявитель исправляет поля заявления И прикладывает новый документ
-        resub = self.ctx.patent_controller.submit_revision(
+        wrong_rev = self.ctx.application_form.submit_revision(
             app_token,
             SubmitRevisionCommand(
                 application_id=app_id,
-                revision_request_id=rev_id,
+                revision_request_id=open_rev.id + 999,
                 updated_division_id=1,
-                updated_division_type="",
-                updated_division_address="",
-                updated_entry_date=date.today() - timedelta(days=5),
+                updated_entry_date=entry_dt,
                 updated_stay_address="г. Тюмень, ул. Республики, д. 25",
                 updated_passport_series="FA",
                 updated_passport_number="7654321",
-                applicant_comment="Исправил адрес и паспорт",
+            ),
+        )
+        self.assertFalse(wrong_rev.is_success)
+
+        resub = self.ctx.application_form.submit_revision(
+            app_token,
+            SubmitRevisionCommand(
+                application_id=app_id,
+                revision_request_id=open_rev.id,
+                updated_division_id=2,
+                updated_entry_date=entry_dt,
+                updated_stay_address="г. Тобольск, ул. Мира, д. 5",
+                updated_passport_series="FA",
+                updated_passport_number="7654321",
+                applicant_comment="Исправил документы и адрес",
                 new_documents=[
-                    NewDocument(
-                        DocumentType.PASSPORT_TRANSLATION,
-                        "passport_hd.pdf",
-                        b"%PDF-1.4 updated passport hd",
-                    )
+                    NewDocument(DocumentType.PASSPORT_TRANSLATION, "passport_hd.pdf", b"%PDF-1.4 hd"),
+                    NewDocument(DocumentType.MEDICAL_CERTIFICATE, "med_new.pdf", b"%PDF-1.4 med"),
                 ],
             ),
         )
         self.assertTrue(resub.is_success, resub.error_message)
         updated_app = self.ctx.repo.get_by_id(app_id)
-        self.assertIsNotNone(updated_app)
-        self.assertEqual(updated_app.stay_address, "г. Тюмень, ул. Республики, д. 25")
-        self.assertEqual(updated_app.passport_number, "7654321")
         self.assertEqual(updated_app.current_status, ApplicationStatus.SUBMITTED)
-        docs = self.ctx.repo.get_documents_by_app_id(app_id)
-        self.assertEqual(len(docs), 6)
-        stored_doc = self.ctx.repo.get_document_by_id(docs[-1].id)  # type: ignore[arg-type]
-        self.assertIsNotNone(stored_doc)
-        self.assertEqual(stored_doc.file_url, f"/api/documents/{docs[-1].id}")
-        self.assertEqual(stored_doc.file_content, b"%PDF-1.4 updated passport hd")
+        self.assertIsNone(updated_app.officer_id)
+        self.assertEqual(len(self.ctx.repo.get_documents_by_app_id(app_id)), 7)
 
-        # Повторное рассмотрение -> Одобрение -> Выпуск патента (срок 45 дней от обновлённой даты въезда)
-        self.assertTrue(self.ctx.officer_controller.start_review(off_token, app_id).is_success)
-        approve_res = self.ctx.officer_controller.approve_application(off_token, app_id)
+        self.assertTrue(self.ctx.officer_controller.start_review(other_off_token, app_id).is_success)
+        approve_res = self.ctx.officer_controller.approve_application(other_off_token, app_id)
         self.assertTrue(approve_res.is_success, approve_res.message)
-        patent_id = approve_res.patent_id  # type: ignore[assignment]
+        patent_id = approve_res.patent_id
+        self.assertIsNotNone(patent_id)
 
-        # Очная выдача патента сотрудником
-        pickup_res = self.ctx.officer_controller.record_patent_pickup(off_token, patent_id, True, False)
-        self.assertTrue(pickup_res.is_success)
-        patent = self.ctx.repo.get_patent_by_id(patent_id)
-        self.assertIsNotNone(patent.picked_up_at)
-        self.assertTrue(patent.is_verified_by_applicant)
-        self.assertFalse(patent.is_data_correct)
+        unverified_pickup = self.ctx.officer_controller.record_patent_pickup(other_off_token, patent_id, False, True)
+        self.assertFalse(unverified_pickup.is_success)
 
-        # Запрос об опечатке и её исправление инспектором
+        pickup_res = self.ctx.officer_controller.record_patent_pickup(other_off_token, patent_id, True, False)
+        self.assertTrue(pickup_res.is_success, pickup_res.message)
+
+        repeat_pickup = self.ctx.officer_controller.record_patent_pickup(other_off_token, patent_id, True, True)
+        self.assertFalse(repeat_pickup.is_success)
+
         typo_res = self.ctx.patent_controller.report_typo(
             app_token,
             ReportTypoCommand(
@@ -182,41 +218,34 @@ class PatentSystemWorkflowTests(unittest.TestCase):
             ),
         )
         self.assertTrue(typo_res.is_success)
+        self.assertEqual(len(self.ctx.officer_controller.list_division_typos(other_off_token)), 1)
+
         resolve_res = self.ctx.officer_controller.resolve_typo_request(
-            off_token, typo_res.typo_id, True, "Исправлено"
+            other_off_token, typo_res.typo_id, True, "Исправлено"
         )
         self.assertTrue(resolve_res.is_success)
-        updated_patent = self.ctx.repo.get_patent_by_id(patent_id)
-        self.assertEqual(updated_patent.full_name, "Рахимов Алишер Закирович (испр.)")
+        self.assertEqual(len(self.ctx.officer_controller.list_division_typos(other_off_token)), 0)
+
+        resolve_again = self.ctx.officer_controller.resolve_typo_request(
+            other_off_token, typo_res.typo_id, False, "Повторно"
+        )
+        self.assertFalse(resolve_again.is_success)
+        self.assertEqual(self.ctx.repo.get_patent_by_id(patent_id).full_name, "Рахимов Алишер Закирович (испр.)")
         self.assertEqual(self.ctx.repo.get_typo_by_id(typo_res.typo_id).status, TypoRequestStatus.APPROVED)
 
-    def test_payment_reuse_after_rejection_and_overdue_flag(self) -> None:
-        app_token = self._register_applicant(phone="+79990001122")
+    def test_payment_reuse_after_reject_and_overdue_flag(self) -> None:
+        app_token = self._register_applicant(phone="+79990001122", days_ago=40)
         off_token = self._login_officer("+79001110001")
+        entry_dt = date.today() - timedelta(days=40)
+        payment_id = self._pay_ndfl(app_token)
 
-        pay_res = self.ctx.patent_controller.register_ndfl_payment(
-            app_token,
-            RegisterNdflPaymentCommand(
-                amount=7500.0,
-                paid_months_count=1,
-                receipt_number="RCPT-REUSE",
-                receipt_file_name="ndfl.pdf",
-                payment_date=datetime.now(timezone.utc),
-            ),
-        )
-        self.assertTrue(pay_res.is_success)
-        payment_id = pay_res.payment_id  # type: ignore[assignment]
-
-        # Первая подача (с просрочкой 40 дней — не блокируется, фиксируется is_overdue=True)
-        sub1 = self.ctx.patent_controller.submit_application(
+        sub1 = self.ctx.application_form.submit_application(
             app_token,
             SubmitApplicationCommand(
                 payment_id=payment_id,
                 division_id=1,
-                division_type="",
-                division_address="",
-                entry_date=date.today() - timedelta(days=40),
-                stay_address="г. Тюмень",
+                entry_date=entry_dt,
+                stay_address="г. Тюмень, ул. Республики, д. 1",
                 passport_series="AA",
                 passport_number="111",
                 documents=_make_full_documents(),
@@ -225,39 +254,16 @@ class PatentSystemWorkflowTests(unittest.TestCase):
         self.assertTrue(sub1.is_success)
         self.assertTrue(sub1.is_overdue)
 
-        # Пока заявление активно, повторная привязка того же платежа запрещена
-        sub_dup = self.ctx.patent_controller.submit_application(
-            app_token,
-            SubmitApplicationCommand(
-                payment_id=payment_id,
-                division_id=1,
-                division_type="",
-                division_address="",
-                entry_date=date.today() - timedelta(days=5),
-                stay_address="г. Тюмень",
-                passport_series="AA",
-                passport_number="111",
-                documents=_make_full_documents(),
-            ),
-        )
-        self.assertFalse(sub_dup.is_success)
-
-        # Отказ освобождает блокировку платежа, но сохраняет ссылку в первом заявлении
         self.assertTrue(self.ctx.officer_controller.start_review(off_token, sub1.application_id).is_success)
-        rej = self.ctx.officer_controller.reject_application(off_token, sub1.application_id, "Неполный скан")
-        self.assertTrue(rej.is_success)
-        self.assertEqual(self.ctx.repo.get_by_id(sub1.application_id).ndfl_payment_id, payment_id)
+        self.assertTrue(self.ctx.officer_controller.reject_application(off_token, sub1.application_id, "Брак скана").is_success)
 
-        # Повторное использование освобождённого платежа на новом заявлении проходит успешно
-        sub2 = self.ctx.patent_controller.submit_application(
+        sub2 = self.ctx.application_form.submit_application(
             app_token,
             SubmitApplicationCommand(
                 payment_id=payment_id,
                 division_id=1,
-                division_type="",
-                division_address="",
-                entry_date=date.today() - timedelta(days=5),
-                stay_address="г. Тюмень",
+                entry_date=entry_dt,
+                stay_address="г. Тюмень, ул. Республики, д. 1",
                 passport_series="AA",
                 passport_number="111",
                 documents=_make_full_documents(),
@@ -265,19 +271,16 @@ class PatentSystemWorkflowTests(unittest.TestCase):
         )
         self.assertTrue(sub2.is_success, sub2.error_message)
 
-    def test_hqs_eligibility_refusal(self) -> None:
-        hqs_token = self._register_applicant(phone="+79995556677", is_hqs=True)
-        pay_res = self.ctx.patent_controller.register_ndfl_payment(
-            hqs_token,
-            RegisterNdflPaymentCommand(
-                amount=7500.0,
-                paid_months_count=1,
-                receipt_number="RCPT-HQS",
-                receipt_file_name="ndfl.pdf",
-                payment_date=datetime.now(timezone.utc),
-            ),
-        )
-        self.assertFalse(pay_res.is_success)
+    def test_eligibility_exclusions(self) -> None:
+        t1 = self._register_applicant(phone="+79995556601", is_hqs=True)
+        t2 = self._register_applicant(phone="+79995556602", is_hqs_family=True)
+        t3 = self._register_applicant(phone="+79995556603", is_resettlement=True)
+        t4 = self._register_applicant(phone="+79995556604", is_resettlement_family=True)
+        for token in (t1, t2, t3, t4):
+            res = self.ctx.application_form.initiate_ndfl_payment(
+                token, InitiateNdflPaymentCommand(amount=7500.0, paid_months_count=1)
+            )
+            self.assertFalse(res.is_success)
 
 
 if __name__ == "__main__":

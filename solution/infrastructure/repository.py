@@ -1,20 +1,24 @@
-"""SQLite-репозиторий (Unit of Work) и клиент платёжного шлюза."""
-
 from __future__ import annotations
 
+import secrets
 import sqlite3
+import threading
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from solution.domain.entities import (
     ApplicationDocument,
     ChangeBundle,
     Division,
+    GatewayReceiptResult,
     NdflPayment,
     Patent,
     PatentApplication,
+    PatentRulesConfig,
+    PaymentSessionInfo,
     RevisionRequest,
+    SaveResult,
     Session,
     SmsConfirmation,
     StatusHistory,
@@ -31,340 +35,305 @@ from solution.domain.enums import (
 
 
 class PaymentGatewayClient:
-    """Учебная имитация подтверждения банковской квитанции внешним шлюзом (п. 6.1)."""
+    def __init__(self, repo: "PatentRepository"):
+        self.repo = repo
 
-    @staticmethod
-    def verify_receipt(receipt_number: str, amount: float) -> bool:
-        return bool(receipt_number.strip()) and amount > 0
+    def create_payment_session(self, payment_id: int, amount: float, applicant_id: int) -> PaymentSessionInfo:
+        external_tx_id = f"TX-{payment_id}-{secrets.token_hex(4).upper()}"
+        conn = self.repo.get_connection()
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            conn.execute(
+                """
+                INSERT INTO gateway_payments (external_tx_id, payment_id, applicant_id, amount, status)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (external_tx_id, payment_id, applicant_id, amount, PaymentStatus.PENDING.value),
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+        return PaymentSessionInfo(
+            external_tx_id=external_tx_id,
+            payment_url=f"/bank/pay/{external_tx_id}",
+        )
+
+    def complete_session(self, external_tx_id: str, approved: bool) -> bool:
+        conn = self.repo.get_connection()
+        row = conn.execute(
+            "SELECT * FROM gateway_payments WHERE external_tx_id = ?",
+            (external_tx_id,),
+        ).fetchone()
+        if row is None or row["status"] != PaymentStatus.PENDING.value:
+            return False
+
+        now = datetime.now(timezone.utc)
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            if approved:
+                receipt_number = f"NDFL-{now.strftime('%Y%m%d')}-{row['payment_id']:05d}"
+                receipt_text = (
+                    f"КВИТАНЦИЯ ОБ ОПЛАТЕ АВАНСОВОГО ПЛАТЕЖА НДФЛ\n"
+                    f"Номер квитанции: {receipt_number}\n"
+                    f"ID операции банка: {external_tx_id}\n"
+                    f"ID платежа: {row['payment_id']}\n"
+                    f"Сумма: {row['amount']:.2f} RUB\n"
+                    f"Статус: CONFIRMED\n"
+                    f"Дата оплаты: {now.isoformat()}\n"
+                ).encode("utf-8")
+                conn.execute(
+                    """
+                    UPDATE gateway_payments
+                    SET status = ?, receipt_number = ?, receipt_content = ?, paid_at = ?
+                    WHERE external_tx_id = ?
+                    """,
+                    (
+                        PaymentStatus.CONFIRMED.value,
+                        receipt_number,
+                        sqlite3.Binary(receipt_text),
+                        now.isoformat(),
+                        external_tx_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE gateway_payments SET status = ?, paid_at = ? WHERE external_tx_id = ?",
+                    (PaymentStatus.FAILED.value, now.isoformat(), external_tx_id),
+                )
+            conn.execute("COMMIT;")
+            return True
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+    def get_session_info(self, external_tx_id: str) -> Optional[Dict[str, object]]:
+        row = self.repo.get_connection().execute(
+            "SELECT external_tx_id, payment_id, applicant_id, amount, status, receipt_number, paid_at "
+            "FROM gateway_payments WHERE external_tx_id = ?",
+            (external_tx_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return dict(row)
+
+    def fetch_receipt(self, external_tx_id: str) -> GatewayReceiptResult:
+        row = self.repo.get_connection().execute(
+            "SELECT * FROM gateway_payments WHERE external_tx_id = ?",
+            (external_tx_id,),
+        ).fetchone()
+        if row is None:
+            return GatewayReceiptResult(is_paid=False, error_message="Операция не найдена в платежном шлюзе.")
+        if row["status"] == PaymentStatus.CONFIRMED.value:
+            return GatewayReceiptResult(
+                is_paid=True,
+                receipt_number=row["receipt_number"],
+                receipt_file_url=f"/api/payments/{row['payment_id']}/receipt",
+                receipt_content=bytes(row["receipt_content"]),
+                paid_at=datetime.fromisoformat(row["paid_at"]) if row["paid_at"] else datetime.now(timezone.utc),
+            )
+        if row["status"] == PaymentStatus.FAILED.value:
+            return GatewayReceiptResult(is_paid=False, error_message="Банк отклонил операцию оплаты.")
+        return GatewayReceiptResult(is_paid=False, error_message="Оплата еще не подтверждена в банке.")
 
 
 class PatentRepository:
-    """Хранилище данных информационной системы на базе SQLite."""
-
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA foreign_keys = ON;")
-        self._init_schema()
-        self._seed_defaults()
+        self._local = threading.local()
+        self._connections: List[sqlite3.Connection] = []
+        self._conn_lock = threading.Lock()
+
+    def get_connection(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            self._local.conn = conn
+            with self._conn_lock:
+                self._connections.append(conn)
+        return conn
 
     def close(self) -> None:
-        self.conn.close()
+        with self._conn_lock:
+            for conn in self._connections:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self._connections.clear()
+        self._local = threading.local()
 
-    def begin_transaction(self) -> None:
-        if not self.conn.in_transaction:
-            self.conn.execute("BEGIN;")
+    def _begin(self, conn: sqlite3.Connection) -> None:
+        conn.execute("BEGIN IMMEDIATE;")
 
-    def commit(self) -> None:
-        self.conn.commit()
+    def _commit(self, conn: sqlite3.Connection) -> None:
+        conn.execute("COMMIT;")
 
-    def rollback(self) -> None:
-        self.conn.rollback()
+    def _rollback(self, conn: sqlite3.Connection) -> None:
+        try:
+            conn.execute("ROLLBACK;")
+        except sqlite3.Error:
+            pass
 
-    def _init_schema(self) -> None:
-        self.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS divisions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                division_type TEXT NOT NULL,
-                name TEXT NOT NULL,
-                address TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                phone TEXT NOT NULL UNIQUE,
-                role TEXT NOT NULL,
-                division_id INTEGER REFERENCES divisions(id),
-                full_name TEXT NOT NULL,
-                birth_date TEXT NOT NULL,
-                citizenship TEXT NOT NULL,
-                passport_series TEXT NOT NULL,
-                passport_number TEXT NOT NULL,
-                is_hqs INTEGER NOT NULL DEFAULT 0,
-                is_hqs_family INTEGER NOT NULL DEFAULT 0,
-                is_resettlement INTEGER NOT NULL DEFAULT 0,
-                is_resettlement_family INTEGER NOT NULL DEFAULT 0,
-                entry_date TEXT NOT NULL,
-                stay_address TEXT NOT NULL,
-                registered_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS sms_confirmations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER REFERENCES users(id),
-                phone TEXT NOT NULL,
-                code TEXT NOT NULL,
-                is_confirmed INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS sessions (
-                token_hash TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL REFERENCES users(id),
-                role TEXT NOT NULL,
-                expires_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS ndfl_payments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                applicant_id INTEGER NOT NULL REFERENCES users(id),
-                amount REAL NOT NULL,
-                paid_months_count INTEGER NOT NULL,
-                receipt_number TEXT NOT NULL UNIQUE,
-                receipt_file_url TEXT NOT NULL,
-                payment_status TEXT NOT NULL,
-                payment_date TEXT NOT NULL,
-                active_application_id INTEGER
-            );
-
-            CREATE TABLE IF NOT EXISTS patent_applications (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                applicant_id INTEGER NOT NULL REFERENCES users(id),
-                officer_id INTEGER REFERENCES users(id),
-                ndfl_payment_id INTEGER NOT NULL REFERENCES ndfl_payments(id),
-                division_id INTEGER NOT NULL REFERENCES divisions(id),
-                division_type TEXT NOT NULL,
-                division_address TEXT NOT NULL,
-                entry_date TEXT NOT NULL,
-                stay_address TEXT NOT NULL,
-                passport_series TEXT NOT NULL,
-                passport_number TEXT NOT NULL,
-                submission_deadline TEXT NOT NULL,
-                current_status TEXT NOT NULL,
-                is_overdue INTEGER NOT NULL DEFAULT 0,
-                decision_comment TEXT NOT NULL DEFAULT '',
-                submitted_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS revision_requests (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                application_id INTEGER NOT NULL REFERENCES patent_applications(id),
-                officer_id INTEGER NOT NULL REFERENCES users(id),
-                required_changes TEXT NOT NULL,
-                is_resolved INTEGER NOT NULL DEFAULT 0,
-                requested_at TEXT NOT NULL,
-                resolved_at TEXT
-            );
-
-            CREATE TABLE IF NOT EXISTS application_documents (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                application_id INTEGER NOT NULL REFERENCES patent_applications(id),
-                revision_request_id INTEGER REFERENCES revision_requests(id),
-                doc_type TEXT NOT NULL,
-                file_name TEXT NOT NULL,
-                file_url TEXT NOT NULL,
-                file_content BLOB NOT NULL DEFAULT X'',
-                is_verified INTEGER NOT NULL DEFAULT 0,
-                uploaded_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS status_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                application_id INTEGER NOT NULL REFERENCES patent_applications(id),
-                initiator_id INTEGER NOT NULL REFERENCES users(id),
-                previous_status TEXT,
-                new_status TEXT NOT NULL,
-                comment TEXT NOT NULL,
-                changed_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS patents (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                application_id INTEGER NOT NULL UNIQUE REFERENCES patent_applications(id),
-                applicant_id INTEGER NOT NULL REFERENCES users(id),
-                issued_officer_id INTEGER NOT NULL REFERENCES users(id),
-                series TEXT NOT NULL,
-                number TEXT NOT NULL UNIQUE,
-                full_name TEXT NOT NULL,
-                birth_date TEXT NOT NULL,
-                citizenship TEXT NOT NULL,
-                passport_data TEXT NOT NULL,
-                territory TEXT NOT NULL,
-                issue_date TEXT NOT NULL,
-                pickup_deadline TEXT NOT NULL,
-                picked_up_at TEXT,
-                is_verified_by_applicant INTEGER NOT NULL DEFAULT 0,
-                is_data_correct INTEGER NOT NULL DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS typo_correction_requests (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                patent_id INTEGER NOT NULL REFERENCES patents(id),
-                applicant_id INTEGER NOT NULL REFERENCES users(id),
-                officer_id INTEGER REFERENCES users(id),
-                field_name TEXT NOT NULL,
-                current_value TEXT NOT NULL,
-                expected_value TEXT NOT NULL,
-                typo_description TEXT NOT NULL,
-                status TEXT NOT NULL,
-                officer_response TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL,
-                resolved_at TEXT
-            );
-            """
+    def get_rules_config(self) -> PatentRulesConfig:
+        conn = self.get_connection()
+        rule_rows = conn.execute("SELECT rule_key, rule_value FROM config_rules").fetchall()
+        rules = {r["rule_key"]: r["rule_value"] for r in rule_rows}
+        country_rows = conn.execute("SELECT country_name FROM config_eligible_citizenships").fetchall()
+        countries = frozenset(r["country_name"] for r in country_rows)
+        doc_rows = conn.execute("SELECT doc_type FROM config_required_documents ORDER BY sort_order").fetchall()
+        doc_types = frozenset(DocumentType(r["doc_type"]) for r in doc_rows)
+        return PatentRulesConfig(
+            eligible_citizenships=countries,
+            submission_deadline_days=int(rules.get("submission_deadline_days", "30")),
+            pickup_deadline_days=int(rules.get("pickup_deadline_days", "45")),
+            required_doc_types=doc_types,
         )
-        cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(application_documents)").fetchall()}
-        if "file_content" not in cols:
-            self.conn.execute("ALTER TABLE application_documents ADD COLUMN file_content BLOB NOT NULL DEFAULT X''")
-        self.conn.commit()
 
-    def _seed_defaults(self) -> None:
-        count = self.conn.execute("SELECT COUNT(*) FROM divisions").fetchone()[0]
-        if count == 0:
-            self.conn.executemany(
-                "INSERT INTO divisions (id, division_type, name, address) VALUES (?, ?, ?, ?)",
-                [
-                    (1, "Подразделение МВД", "ОВМ УМВД по г. Тюмени", "г. Тюмень, ул. Республики, д. 55"),
-                    (2, "ФГУП «ПВС» МВД России", "Филиал ФГУП «ПВС» МВД России", "г. Тюмень, ул. 50 лет Октября, д. 63"),
-                ],
-            )
-            now_iso = datetime.now(timezone.utc).isoformat()
-            self.conn.executemany(
-                """
-                INSERT INTO users (
-                    phone, role, division_id, full_name, birth_date, citizenship,
-                    passport_series, passport_number, is_hqs, is_hqs_family,
-                    is_resettlement, is_resettlement_family, entry_date, stay_address, registered_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?)
-                """,
-                [
-                    (
-                        "+79001110001",
-                        Role.OFFICER.value,
-                        1,
-                        "Сергеев Виктор Николаевич (Инспектор ОВМ МВД)",
-                        "1985-04-12",
-                        "Россия",
-                        "7105",
-                        "112233",
-                        "2020-01-01",
-                        "г. Тюмень, ул. Республики, д. 55",
-                        now_iso,
-                    ),
-                    (
-                        "+79001110002",
-                        Role.OFFICER.value,
-                        2,
-                        "Ковалёва Анна Петровна (Специалист ПВС МВД)",
-                        "1990-09-23",
-                        "Россия",
-                        "7110",
-                        "445566",
-                        "2020-01-01",
-                        "г. Тюмень, ул. 50 лет Октября, д. 63",
-                        now_iso,
-                    ),
-                ],
-            )
-            self.conn.commit()
-
-    # ---------- Divisions & Users ----------
+    def list_required_documents(self) -> List[Tuple[DocumentType, str]]:
+        rows = self.get_connection().execute(
+            "SELECT doc_type, label FROM config_required_documents ORDER BY sort_order ASC"
+        ).fetchall()
+        return [(DocumentType(r["doc_type"]), r["label"]) for r in rows]
 
     def list_divisions(self) -> List[Division]:
-        rows = self.conn.execute("SELECT * FROM divisions ORDER BY id").fetchall()
+        rows = self.get_connection().execute("SELECT * FROM divisions ORDER BY id").fetchall()
         return [self._row_to_division(r) for r in rows]
 
+    def find_divisions_by_territory(self, stay_address: str) -> List[Division]:
+        divisions = self.list_divisions()
+        return [d for d in divisions if d.serves_address(stay_address)]
+
     def find_division_by_id(self, division_id: int) -> Optional[Division]:
-        row = self.conn.execute("SELECT * FROM divisions WHERE id = ?", (division_id,)).fetchone()
+        row = self.get_connection().execute("SELECT * FROM divisions WHERE id = ?", (division_id,)).fetchone()
         return self._row_to_division(row) if row else None
 
     def find_user_by_phone(self, phone: str) -> Optional[User]:
-        row = self.conn.execute("SELECT * FROM users WHERE phone = ?", (phone,)).fetchone()
+        row = self.get_connection().execute("SELECT * FROM users WHERE phone = ?", (phone,)).fetchone()
         return self._row_to_user(row) if row else None
 
     def find_applicant_by_id(self, applicant_id: int) -> Optional[User]:
-        row = self.conn.execute(
+        row = self.get_connection().execute(
             "SELECT * FROM users WHERE id = ? AND role = ?",
             (applicant_id, Role.APPLICANT.value),
         ).fetchone()
         return self._row_to_user(row) if row else None
 
     def find_officer_by_id(self, officer_id: int) -> Optional[User]:
-        row = self.conn.execute(
+        row = self.get_connection().execute(
             "SELECT * FROM users WHERE id = ? AND role = ?",
             (officer_id, Role.OFFICER.value),
         ).fetchone()
         return self._row_to_user(row) if row else None
 
     def save_user(self, user: User) -> User:
-        cur = self.conn.execute(
-            """
-            INSERT INTO users (
-                phone, role, division_id, full_name, birth_date, citizenship,
-                passport_series, passport_number, is_hqs, is_hqs_family,
-                is_resettlement, is_resettlement_family, entry_date, stay_address, registered_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                user.phone,
-                user.role.value,
-                user.division_id,
-                user.full_name,
-                user.birth_date.isoformat(),
-                user.citizenship,
-                user.passport_series,
-                user.passport_number,
-                int(user.is_hqs),
-                int(user.is_hqs_family),
-                int(user.is_resettlement),
-                int(user.is_resettlement_family),
-                user.entry_date.isoformat(),
-                user.stay_address,
-                user.registered_at.isoformat(),
-            ),
-        )
-        self.conn.commit()
-        user.id = cur.lastrowid
-        return user
-
-    # ---------- SMS & Sessions ----------
-
-    def save_sms_confirmation(self, sms: SmsConfirmation) -> SmsConfirmation:
-        if sms.id is None:
-            cur = self.conn.execute(
+        conn = self.get_connection()
+        self._begin(conn)
+        try:
+            cur = conn.execute(
                 """
-                INSERT INTO sms_confirmations (user_id, phone, code, is_confirmed, created_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO users (
+                    phone, role, division_id, full_name, birth_date, citizenship,
+                    passport_series, passport_number, is_hqs, is_hqs_family,
+                    is_resettlement, is_resettlement_family, entry_date, stay_address, registered_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    sms.user_id,
-                    sms.phone,
-                    sms.code,
-                    int(sms.is_confirmed),
-                    sms.created_at.isoformat(),
-                    sms.expires_at.isoformat(),
+                    user.phone,
+                    user.role.value,
+                    user.division_id,
+                    user.full_name,
+                    user.birth_date.isoformat(),
+                    user.citizenship,
+                    user.passport_series,
+                    user.passport_number,
+                    int(user.is_hqs),
+                    int(user.is_hqs_family),
+                    int(user.is_resettlement),
+                    int(user.is_resettlement_family),
+                    user.entry_date.isoformat(),
+                    user.stay_address,
+                    user.registered_at.isoformat(),
                 ),
             )
-            sms.id = cur.lastrowid
-        else:
-            self.conn.execute(
-                "UPDATE sms_confirmations SET user_id = ?, is_confirmed = ? WHERE id = ?",
-                (sms.user_id, int(sms.is_confirmed), sms.id),
-            )
-        self.conn.commit()
-        return sms
+            user.id = cur.lastrowid
+            self._commit(conn)
+            return user
+        except Exception:
+            self._rollback(conn)
+            raise
+
+    def save_sms_confirmation(self, sms: SmsConfirmation) -> SmsConfirmation:
+        conn = self.get_connection()
+        self._begin(conn)
+        try:
+            if sms.id is None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO sms_confirmations (
+                        user_id, phone, code, is_confirmed, created_at, expires_at, confirmed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sms.user_id,
+                        sms.phone,
+                        sms.code,
+                        int(sms.is_confirmed),
+                        sms.created_at.isoformat(),
+                        sms.expires_at.isoformat(),
+                        sms.confirmed_at.isoformat() if sms.confirmed_at else None,
+                    ),
+                )
+                sms.id = cur.lastrowid
+            else:
+                conn.execute(
+                    """
+                    UPDATE sms_confirmations
+                    SET user_id = ?, is_confirmed = ?, confirmed_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        sms.user_id,
+                        int(sms.is_confirmed),
+                        sms.confirmed_at.isoformat() if sms.confirmed_at else None,
+                        sms.id,
+                    ),
+                )
+            self._commit(conn)
+            return sms
+        except Exception:
+            self._rollback(conn)
+            raise
 
     def get_latest_sms_for_phone(self, phone: str) -> Optional[SmsConfirmation]:
-        row = self.conn.execute(
+        row = self.get_connection().execute(
             "SELECT * FROM sms_confirmations WHERE phone = ? ORDER BY id DESC LIMIT 1",
             (phone,),
         ).fetchone()
         return self._row_to_sms(row) if row else None
 
     def save_session(self, session: Session) -> None:
-        self.conn.execute(
-            "INSERT OR REPLACE INTO sessions (token_hash, user_id, role, expires_at) VALUES (?, ?, ?, ?)",
-            (session.token_hash, session.user_id, session.role.value, session.expires_at.isoformat()),
-        )
-        self.conn.commit()
+        conn = self.get_connection()
+        self._begin(conn)
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO sessions (token_hash, user_id, role, expires_at) VALUES (?, ?, ?, ?)",
+                (session.token_hash, session.user_id, session.role.value, session.expires_at.isoformat()),
+            )
+            self._commit(conn)
+        except Exception:
+            self._rollback(conn)
+            raise
 
     def get_session(self, token_hash: str) -> Optional[Session]:
-        row = self.conn.execute("SELECT * FROM sessions WHERE token_hash = ?", (token_hash,)).fetchone()
+        row = self.get_connection().execute(
+            "SELECT * FROM sessions WHERE token_hash = ?",
+            (token_hash,),
+        ).fetchone()
         if not row:
             return None
         return Session(
@@ -374,40 +343,84 @@ class PatentRepository:
             expires_at=datetime.fromisoformat(row["expires_at"]),
         )
 
-    # ---------- NDFL Payments ----------
+    def delete_session(self, token_hash: str) -> None:
+        conn = self.get_connection()
+        self._begin(conn)
+        try:
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+            self._commit(conn)
+        except Exception:
+            self._rollback(conn)
+            raise
 
     def save_ndfl_payment(self, payment: NdflPayment) -> NdflPayment:
-        if payment.id is None:
-            cur = self.conn.execute(
-                """
-                INSERT INTO ndfl_payments (
-                    applicant_id, amount, paid_months_count, receipt_number,
-                    receipt_file_url, payment_status, payment_date, active_application_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    payment.applicant_id,
-                    payment.amount,
-                    payment.paid_months_count,
-                    payment.receipt_number,
-                    payment.receipt_file_url,
-                    payment.payment_status.value,
-                    payment.payment_date.isoformat(),
-                    payment.active_application_id,
-                ),
-            )
-            payment.id = cur.lastrowid
-        else:
-            self.conn.execute(
-                "UPDATE ndfl_payments SET active_application_id = ? WHERE id = ?",
-                (payment.active_application_id, payment.id),
-            )
-        self.conn.commit()
-        return payment
+        conn = self.get_connection()
+        self._begin(conn)
+        try:
+            if payment.id is None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO ndfl_payments (
+                        applicant_id, amount, paid_months_count, external_tx_id,
+                        receipt_number, receipt_file_url, receipt_content,
+                        payment_status, payment_date, active_application_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        payment.applicant_id,
+                        payment.amount,
+                        payment.paid_months_count,
+                        payment.external_tx_id,
+                        payment.receipt_number,
+                        payment.receipt_file_url,
+                        sqlite3.Binary(payment.receipt_content),
+                        payment.payment_status.value,
+                        payment.payment_date.isoformat() if payment.payment_date else None,
+                        payment.active_application_id,
+                    ),
+                )
+                payment.id = cur.lastrowid
+            else:
+                conn.execute(
+                    """
+                    UPDATE ndfl_payments
+                    SET external_tx_id = ?, receipt_number = ?, receipt_file_url = ?,
+                        receipt_content = ?, payment_status = ?, payment_date = ?, active_application_id = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        payment.external_tx_id,
+                        payment.receipt_number,
+                        payment.receipt_file_url,
+                        sqlite3.Binary(payment.receipt_content),
+                        payment.payment_status.value,
+                        payment.payment_date.isoformat() if payment.payment_date else None,
+                        payment.active_application_id,
+                        payment.id,
+                    ),
+                )
+            self._commit(conn)
+            return payment
+        except Exception:
+            self._rollback(conn)
+            raise
 
-    def find_payment_by_id(self, payment_id: int) -> Optional[NdflPayment]:
-        row = self.conn.execute("SELECT * FROM ndfl_payments WHERE id = ?", (payment_id,)).fetchone()
-        return self._row_to_payment(row) if row else None
+    def find_payment_by_id(self, payment_id: int, include_receipt_content: bool = False) -> Optional[NdflPayment]:
+        if include_receipt_content:
+            row = self.get_connection().execute(
+                "SELECT * FROM ndfl_payments WHERE id = ?",
+                (payment_id,),
+            ).fetchone()
+        else:
+            row = self.get_connection().execute(
+                """
+                SELECT id, applicant_id, amount, paid_months_count, external_tx_id,
+                       receipt_number, receipt_file_url, payment_status, payment_date, active_application_id
+                FROM ndfl_payments WHERE id = ?
+                """,
+                (payment_id,),
+            ).fetchone()
+        return self._row_to_payment(row, include_content=include_receipt_content) if row else None
 
     def find_usable_ndfl_payment(self, payment_id: int, applicant_id: int) -> Optional[NdflPayment]:
         payment = self.find_payment_by_id(payment_id)
@@ -416,44 +429,43 @@ class PatentRepository:
         return None
 
     def get_payments_by_applicant_id(self, applicant_id: int) -> List[NdflPayment]:
-        rows = self.conn.execute(
-            "SELECT * FROM ndfl_payments WHERE applicant_id = ? ORDER BY id DESC",
+        rows = self.get_connection().execute(
+            """
+            SELECT id, applicant_id, amount, paid_months_count, external_tx_id,
+                   receipt_number, receipt_file_url, payment_status, payment_date, active_application_id
+            FROM ndfl_payments WHERE applicant_id = ? ORDER BY id DESC
+            """,
             (applicant_id,),
         ).fetchall()
         return [self._row_to_payment(r) for r in rows]
 
-    # ---------- Applications & Atomic Bundles ----------
-
     def get_by_id(self, app_id: int) -> Optional[PatentApplication]:
-        row = self.conn.execute("SELECT * FROM patent_applications WHERE id = ?", (app_id,)).fetchone()
+        row = self.get_connection().execute(
+            "SELECT * FROM patent_applications WHERE id = ?",
+            (app_id,),
+        ).fetchone()
         return self._row_to_application(row) if row else None
 
     def get_applications_by_applicant_id(self, applicant_id: int) -> List[PatentApplication]:
-        rows = self.conn.execute(
+        rows = self.get_connection().execute(
             "SELECT * FROM patent_applications WHERE applicant_id = ? ORDER BY id DESC",
             (applicant_id,),
         ).fetchall()
         return [self._row_to_application(r) for r in rows]
 
     def get_pending_queue_by_division(self, division_id: int) -> List[PatentApplication]:
-        rows = self.conn.execute(
+        rows = self.get_connection().execute(
             """
             SELECT * FROM patent_applications
-            WHERE division_id = ? AND current_status IN (?, ?, ?, ?)
+            WHERE division_id = ?
             ORDER BY id DESC
             """,
-            (
-                division_id,
-                ApplicationStatus.SUBMITTED.value,
-                ApplicationStatus.UNDER_REVIEW.value,
-                ApplicationStatus.NEEDS_REVISION.value,
-                ApplicationStatus.APPROVED.value,
-            ),
+            (division_id,),
         ).fetchall()
         return [self._row_to_application(r) for r in rows]
 
     def get_documents_by_app_id(self, app_id: int) -> List[ApplicationDocument]:
-        rows = self.conn.execute(
+        rows = self.get_connection().execute(
             """
             SELECT id, application_id, revision_request_id, doc_type, file_name, file_url, is_verified, uploaded_at
             FROM application_documents
@@ -465,32 +477,55 @@ class PatentRepository:
         return [self._row_to_doc(r) for r in rows]
 
     def get_document_by_id(self, doc_id: int) -> Optional[ApplicationDocument]:
-        row = self.conn.execute(
+        row = self.get_connection().execute(
             "SELECT * FROM application_documents WHERE id = ?",
             (doc_id,),
         ).fetchone()
         return self._row_to_doc(row, include_content=True) if row else None
 
+    def update_document_verification(self, doc: ApplicationDocument) -> bool:
+        conn = self.get_connection()
+        self._begin(conn)
+        try:
+            cur = conn.execute(
+                "UPDATE application_documents SET is_verified = ? WHERE id = ?",
+                (int(doc.is_verified), doc.id),
+            )
+            self._commit(conn)
+            return cur.rowcount == 1
+        except Exception:
+            self._rollback(conn)
+            raise
+
     def get_history_by_app_id(self, app_id: int) -> List[StatusHistory]:
-        rows = self.conn.execute(
+        rows = self.get_connection().execute(
             "SELECT * FROM status_history WHERE application_id = ? ORDER BY id ASC",
             (app_id,),
         ).fetchall()
         return [self._row_to_history(r) for r in rows]
 
     def get_revision_requests_by_app_id(self, app_id: int) -> List[RevisionRequest]:
-        rows = self.conn.execute(
+        rows = self.get_connection().execute(
             "SELECT * FROM revision_requests WHERE application_id = ? ORDER BY id DESC",
             (app_id,),
         ).fetchall()
         return [self._row_to_revision(r) for r in rows]
 
-    def save_bundle(self, bundle: ChangeBundle) -> int:
+    def get_open_revision_request(self, app_id: int) -> Optional[RevisionRequest]:
+        row = self.get_connection().execute(
+            "SELECT * FROM revision_requests WHERE application_id = ? AND is_resolved = 0 ORDER BY id DESC LIMIT 1",
+            (app_id,),
+        ).fetchone()
+        return self._row_to_revision(row) if row else None
+
+    def save_bundle(self, bundle: ChangeBundle) -> SaveResult:
+        conn = self.get_connection()
         app = bundle.application
-        self.begin_transaction()
+        patent_id: Optional[int] = None
+        self._begin(conn)
         try:
             if app.id is None:
-                cur = self.conn.execute(
+                cur = conn.execute(
                     """
                     INSERT INTO patent_applications (
                         applicant_id, officer_id, ndfl_payment_id, division_id,
@@ -520,7 +555,7 @@ class PatentRepository:
                 )
                 app.id = cur.lastrowid
             else:
-                self.conn.execute(
+                conn.execute(
                     """
                     UPDATE patent_applications
                     SET officer_id = ?, division_id = ?, division_type = ?, division_address = ?,
@@ -551,7 +586,7 @@ class PatentRepository:
                 payment = bundle.updated_payment
                 if app.current_status == ApplicationStatus.SUBMITTED and payment.active_application_id is None:
                     payment.bind_to_application(app.id)
-                    cur = self.conn.execute(
+                    cur = conn.execute(
                         """
                         UPDATE ndfl_payments
                         SET active_application_id = ?
@@ -560,9 +595,9 @@ class PatentRepository:
                         (payment.active_application_id, payment.id),
                     )
                     if cur.rowcount != 1:
-                        raise ValueError("Платёж НДФЛ уже используется другим активным заявлением.")
+                        raise ValueError("Платеж НДФЛ уже используется другим активным заявлением.")
                 else:
-                    self.conn.execute(
+                    conn.execute(
                         "UPDATE ndfl_payments SET active_application_id = ? WHERE id = ?",
                         (payment.active_application_id, payment.id),
                     )
@@ -571,7 +606,7 @@ class PatentRepository:
                 rev = bundle.revision_request
                 rev.application_id = app.id
                 if rev.id is None:
-                    cur = self.conn.execute(
+                    cur = conn.execute(
                         """
                         INSERT INTO revision_requests (
                             application_id, officer_id, required_changes, is_resolved, requested_at, resolved_at
@@ -588,14 +623,25 @@ class PatentRepository:
                     )
                     rev.id = cur.lastrowid
                 else:
-                    self.conn.execute(
-                        "UPDATE revision_requests SET is_resolved = ?, resolved_at = ? WHERE id = ?",
-                        (int(rev.is_resolved), rev.resolved_at.isoformat() if rev.resolved_at else None, rev.id),
+                    cur = conn.execute(
+                        """
+                        UPDATE revision_requests
+                        SET is_resolved = ?, resolved_at = ?
+                        WHERE id = ? AND application_id = ? AND is_resolved = 0
+                        """,
+                        (
+                            int(rev.is_resolved),
+                            rev.resolved_at.isoformat() if rev.resolved_at else None,
+                            rev.id,
+                            app.id,
+                        ),
                     )
+                    if cur.rowcount != 1:
+                        raise ValueError("Запрос на доработку уже закрыт или не принадлежит заявлению.")
 
             for doc in bundle.documents:
                 doc.application_id = app.id
-                cur = self.conn.execute(
+                cur = conn.execute(
                     """
                     INSERT INTO application_documents (
                         application_id, revision_request_id, doc_type, file_name,
@@ -615,7 +661,7 @@ class PatentRepository:
                 )
                 doc.id = cur.lastrowid
                 doc.file_url = f"/api/documents/{doc.id}"
-                self.conn.execute(
+                conn.execute(
                     "UPDATE application_documents SET file_url = ? WHERE id = ?",
                     (doc.file_url, doc.id),
                 )
@@ -623,7 +669,7 @@ class PatentRepository:
             if bundle.history_record is not None:
                 h = bundle.history_record
                 h.application_id = app.id
-                cur = self.conn.execute(
+                cur = conn.execute(
                     """
                     INSERT INTO status_history (
                         application_id, initiator_id, previous_status, new_status, comment, changed_at
@@ -643,7 +689,7 @@ class PatentRepository:
             if bundle.generated_patent is not None:
                 p = bundle.generated_patent
                 p.application_id = app.id
-                cur = self.conn.execute(
+                cur = conn.execute(
                     """
                     INSERT INTO patents (
                         application_id, applicant_id, issued_officer_id, series, number,
@@ -670,125 +716,200 @@ class PatentRepository:
                     ),
                 )
                 p.id = cur.lastrowid
+                patent_id = p.id
 
-            self.commit()
-            return app.id
-        except Exception:
-            self.rollback()
-            raise
-
-    # ---------- Patents & Typo Requests ----------
+            self._commit(conn)
+            return SaveResult(is_success=True, application_id=app.id, patent_id=patent_id)
+        except Exception as exc:
+            self._rollback(conn)
+            return SaveResult(is_success=False, error_message=str(exc))
 
     def get_patent_by_id(self, patent_id: int) -> Optional[Patent]:
-        row = self.conn.execute("SELECT * FROM patents WHERE id = ?", (patent_id,)).fetchone()
+        row = self.get_connection().execute("SELECT * FROM patents WHERE id = ?", (patent_id,)).fetchone()
         return self._row_to_patent(row) if row else None
 
     def get_patent_by_application_id(self, app_id: int) -> Optional[Patent]:
-        row = self.conn.execute("SELECT * FROM patents WHERE application_id = ?", (app_id,)).fetchone()
+        row = self.get_connection().execute(
+            "SELECT * FROM patents WHERE application_id = ?",
+            (app_id,),
+        ).fetchone()
         return self._row_to_patent(row) if row else None
 
     def get_patents_by_applicant_id(self, applicant_id: int) -> List[Patent]:
-        rows = self.conn.execute(
+        rows = self.get_connection().execute(
             "SELECT * FROM patents WHERE applicant_id = ? ORDER BY id DESC",
             (applicant_id,),
         ).fetchall()
         return [self._row_to_patent(r) for r in rows]
 
-    def save_patent(self, patent: Patent) -> None:
-        self.conn.execute(
-            """
-            UPDATE patents
-            SET issued_officer_id = ?, full_name = ?, birth_date = ?, citizenship = ?,
-                passport_data = ?, territory = ?, picked_up_at = ?,
-                is_verified_by_applicant = ?, is_data_correct = ?
-            WHERE id = ?
-            """,
-            (
-                patent.issued_officer_id,
-                patent.full_name,
-                patent.birth_date.isoformat(),
-                patent.citizenship,
-                patent.passport_data,
-                patent.territory,
-                patent.picked_up_at.isoformat() if patent.picked_up_at else None,
-                int(patent.is_verified_by_applicant),
-                int(patent.is_data_correct),
-                patent.id,
-            ),
-        )
-        self.conn.commit()
-
-    def save_typo_request(self, request: TypoCorrectionRequest) -> TypoCorrectionRequest:
-        if request.id is None:
-            cur = self.conn.execute(
+    def record_patent_pickup_atomically(self, patent: Patent, history: StatusHistory) -> SaveResult:
+        conn = self.get_connection()
+        self._begin(conn)
+        try:
+            cur = conn.execute(
                 """
-                INSERT INTO typo_correction_requests (
-                    patent_id, applicant_id, officer_id, field_name, current_value,
-                    expected_value, typo_description, status, officer_response, created_at, resolved_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                UPDATE patents
+                SET issued_officer_id = ?, picked_up_at = ?, is_verified_by_applicant = ?, is_data_correct = ?
+                WHERE id = ? AND picked_up_at IS NULL
                 """,
                 (
-                    request.patent_id,
-                    request.applicant_id,
-                    request.officer_id,
-                    request.field_name,
-                    request.current_value,
-                    request.expected_value,
-                    request.typo_description,
-                    request.status.value,
-                    request.officer_response,
-                    request.created_at.isoformat(),
-                    request.resolved_at.isoformat() if request.resolved_at else None,
+                    patent.issued_officer_id,
+                    patent.picked_up_at.isoformat() if patent.picked_up_at else None,
+                    int(patent.is_verified_by_applicant),
+                    int(patent.is_data_correct),
+                    patent.id,
                 ),
             )
-            request.id = cur.lastrowid
-        else:
-            self.conn.execute(
+            if cur.rowcount != 1:
+                raise ValueError("Патент уже был выдан ранее.")
+            conn.execute(
+                """
+                INSERT INTO status_history (
+                    application_id, initiator_id, previous_status, new_status, comment, changed_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    history.application_id,
+                    history.initiator_id,
+                    history.previous_status.value if history.previous_status else None,
+                    history.new_status.value,
+                    history.comment,
+                    history.changed_at.isoformat(),
+                ),
+            )
+            self._commit(conn)
+            return SaveResult(is_success=True, application_id=history.application_id, patent_id=patent.id)
+        except Exception as exc:
+            self._rollback(conn)
+            return SaveResult(is_success=False, error_message=str(exc))
+
+    def save_typo_request(self, request: TypoCorrectionRequest) -> TypoCorrectionRequest:
+        conn = self.get_connection()
+        self._begin(conn)
+        try:
+            if request.id is None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO typo_correction_requests (
+                        patent_id, applicant_id, officer_id, field_name, current_value,
+                        expected_value, typo_description, status, officer_response, created_at, resolved_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        request.patent_id,
+                        request.applicant_id,
+                        request.officer_id,
+                        request.field_name,
+                        request.current_value,
+                        request.expected_value,
+                        request.typo_description,
+                        request.status.value,
+                        request.officer_response,
+                        request.created_at.isoformat(),
+                        request.resolved_at.isoformat() if request.resolved_at else None,
+                    ),
+                )
+                request.id = cur.lastrowid
+            else:
+                conn.execute(
+                    """
+                    UPDATE typo_correction_requests
+                    SET officer_id = ?, status = ?, officer_response = ?, resolved_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        request.officer_id,
+                        request.status.value,
+                        request.officer_response,
+                        request.resolved_at.isoformat() if request.resolved_at else None,
+                        request.id,
+                    ),
+                )
+            self._commit(conn)
+            return request
+        except Exception:
+            self._rollback(conn)
+            raise
+
+    def resolve_typo_atomically(self, patent: Optional[Patent], typo: TypoCorrectionRequest) -> SaveResult:
+        conn = self.get_connection()
+        self._begin(conn)
+        try:
+            if patent is not None:
+                conn.execute(
+                    """
+                    UPDATE patents
+                    SET full_name = ?, birth_date = ?, citizenship = ?, passport_data = ?, territory = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        patent.full_name,
+                        patent.birth_date.isoformat(),
+                        patent.citizenship,
+                        patent.passport_data,
+                        patent.territory,
+                        patent.id,
+                    ),
+                )
+            cur = conn.execute(
                 """
                 UPDATE typo_correction_requests
                 SET officer_id = ?, status = ?, officer_response = ?, resolved_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status = ?
                 """,
                 (
-                    request.officer_id,
-                    request.status.value,
-                    request.officer_response,
-                    request.resolved_at.isoformat() if request.resolved_at else None,
-                    request.id,
+                    typo.officer_id,
+                    typo.status.value,
+                    typo.officer_response,
+                    typo.resolved_at.isoformat() if typo.resolved_at else None,
+                    typo.id,
+                    TypoRequestStatus.NEW.value,
                 ),
             )
-        self.conn.commit()
-        return request
+            if cur.rowcount != 1:
+                raise ValueError("Обращение об опечатке уже рассмотрено.")
+            self._commit(conn)
+            return SaveResult(is_success=True, patent_id=typo.patent_id)
+        except Exception as exc:
+            self._rollback(conn)
+            return SaveResult(is_success=False, error_message=str(exc))
 
     def get_typo_by_id(self, typo_id: int) -> Optional[TypoCorrectionRequest]:
-        row = self.conn.execute("SELECT * FROM typo_correction_requests WHERE id = ?", (typo_id,)).fetchone()
+        row = self.get_connection().execute(
+            "SELECT * FROM typo_correction_requests WHERE id = ?",
+            (typo_id,),
+        ).fetchone()
         return self._row_to_typo(row) if row else None
 
     def get_typos_by_patent_id(self, patent_id: int) -> List[TypoCorrectionRequest]:
-        rows = self.conn.execute(
+        rows = self.get_connection().execute(
             "SELECT * FROM typo_correction_requests WHERE patent_id = ? ORDER BY id DESC",
             (patent_id,),
         ).fetchall()
         return [self._row_to_typo(r) for r in rows]
 
     def get_open_typos_by_division(self, division_id: int) -> List[TypoCorrectionRequest]:
-        rows = self.conn.execute(
+        rows = self.get_connection().execute(
             """
             SELECT t.* FROM typo_correction_requests t
             JOIN patents p ON t.patent_id = p.id
             JOIN patent_applications a ON p.application_id = a.id
-            WHERE a.division_id = ?
+            WHERE a.division_id = ? AND t.status = ?
             ORDER BY t.id DESC
             """,
-            (division_id,),
+            (division_id, TypoRequestStatus.NEW.value),
         ).fetchall()
         return [self._row_to_typo(r) for r in rows]
 
-    # ---------- Row Mappers ----------
-
     @staticmethod
     def _row_to_division(r: sqlite3.Row) -> Division:
-        return Division(id=r["id"], division_type=r["division_type"], name=r["name"], address=r["address"])
+        return Division(
+            id=r["id"],
+            division_type=r["division_type"],
+            name=r["name"],
+            address=r["address"],
+            serviced_territory=r["serviced_territory"],
+        )
 
     @staticmethod
     def _row_to_user(r: sqlite3.Row) -> User:
@@ -821,20 +942,23 @@ class PatentRepository:
             is_confirmed=bool(r["is_confirmed"]),
             created_at=datetime.fromisoformat(r["created_at"]),
             expires_at=datetime.fromisoformat(r["expires_at"]),
+            confirmed_at=datetime.fromisoformat(r["confirmed_at"]) if r["confirmed_at"] else None,
         )
 
     @staticmethod
-    def _row_to_payment(r: sqlite3.Row) -> NdflPayment:
+    def _row_to_payment(r: sqlite3.Row, include_content: bool = False) -> NdflPayment:
         return NdflPayment(
             id=r["id"],
             applicant_id=r["applicant_id"],
             amount=float(r["amount"]),
             paid_months_count=r["paid_months_count"],
+            external_tx_id=r["external_tx_id"],
             receipt_number=r["receipt_number"],
             receipt_file_url=r["receipt_file_url"],
             payment_status=PaymentStatus(r["payment_status"]),
-            payment_date=datetime.fromisoformat(r["payment_date"]),
+            payment_date=datetime.fromisoformat(r["payment_date"]) if r["payment_date"] else None,
             active_application_id=r["active_application_id"],
+            receipt_content=bytes(r["receipt_content"]) if include_content else b"",
         )
 
     @staticmethod

@@ -2,5 +2,7 @@ __pycache__/
 *.py[cod]
 solution/data/*.db
 solution/data/*.db-journal
+solution/data/*.db-wal
+solution/data/*.db-shm
 .DS_Store
 Thumbs.db

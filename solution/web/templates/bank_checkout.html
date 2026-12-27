@@ -1,0 +1,25 @@
+<div class="auth-wrap">
+  <div class="card">
+    <h1>Учебный банковский шлюз</h1>
+    <p class="muted">Внешняя страница подтверждения авансового платежа НДФЛ.</p>
+    <div class="kv-grid">
+      <div class="kv-box">
+        <div class="kv-label">Операция банка</div>
+        <div class="kv-value"><code>{{EXTERNAL_TX_ID}}</code></div>
+      </div>
+      <div class="kv-box">
+        <div class="kv-label">Номер платежа</div>
+        <div class="kv-value">#{{PAYMENT_ID}}</div>
+      </div>
+      <div class="kv-box">
+        <div class="kv-label">Сумма к списанию</div>
+        <div class="kv-value">{{AMOUNT}} руб.</div>
+      </div>
+      <div class="kv-box">
+        <div class="kv-label">Статус</div>
+        <div class="kv-value">{{STATUS}}</div>
+      </div>
+    </div>
+    {{ACTIONS_BLOCK}}
+  </div>
+</div>

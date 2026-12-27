@@ -1,5 +1,3 @@
-"""Точка входа приложения оформления и выдачи патента (Тема №6)."""
-
 import argparse
 import sys
 from pathlib import Path
@@ -12,13 +10,12 @@ from solution.web.server import run_server
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Информационная система «Патентатор» (Тема №6)")
-    parser.add_argument("--host", default="127.0.0.1", help="Хост сервера")
-    parser.add_argument("--port", type=int, default=8000, help="Порт сервера")
+    parser = argparse.ArgumentParser(description="Информационная система Патентатор")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
     parser.add_argument(
         "--db",
         default=str(Path(__file__).resolve().parent / "data" / "patentator.db"),
-        help="Путь к файлу SQLite БД",
     )
     args = parser.parse_args()
     run_server(host=args.host, port=args.port, db_path=args.db)

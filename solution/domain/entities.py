@@ -1,10 +1,8 @@
-"""Доменные сущности, команды и пакеты изменений приложения оформления патентов."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import List, Optional
+from typing import FrozenSet, List, Optional
 
 from solution.domain.enums import (
     ApplicationStatus,
@@ -14,13 +12,13 @@ from solution.domain.enums import (
     TypoRequestStatus,
 )
 
-ELIGIBLE_CITIZENSHIPS = {
-    "Азербайджан",
-    "Таджикистан",
-    "Узбекистан",
-    "Молдова",
-    "Украина",
-}
+
+@dataclass(frozen=True)
+class PatentRulesConfig:
+    eligible_citizenships: FrozenSet[str]
+    submission_deadline_days: int
+    pickup_deadline_days: int
+    required_doc_types: FrozenSet[DocumentType]
 
 
 @dataclass
@@ -29,6 +27,15 @@ class Division:
     division_type: str
     name: str
     address: str
+    serviced_territory: str
+
+    def serves_address(self, stay_address: str) -> bool:
+        normalized_address = stay_address.strip().lower()
+        normalized_territory = self.serviced_territory.strip().lower()
+        if not normalized_address or not normalized_territory:
+            return False
+        tokens = [part.strip() for part in normalized_territory.split(",") if part.strip()]
+        return any(token in normalized_address for token in tokens)
 
 
 @dataclass
@@ -50,8 +57,8 @@ class User:
     stay_address: str
     registered_at: datetime
 
-    def is_eligible_for_patent(self) -> bool:
-        if self.citizenship not in ELIGIBLE_CITIZENSHIPS:
+    def is_eligible_for_patent(self, config: PatentRulesConfig) -> bool:
+        if self.citizenship not in config.eligible_citizenships:
             return False
         if self.is_hqs or self.is_hqs_family:
             return False
@@ -59,8 +66,8 @@ class User:
             return False
         return True
 
-    def is_entry_within_30_days(self, current_date: date) -> bool:
-        return current_date <= self.entry_date + timedelta(days=30)
+    def is_entry_within_30_days(self, current_date: date, config: PatentRulesConfig) -> bool:
+        return current_date <= self.entry_date + timedelta(days=config.submission_deadline_days)
 
     def belongs_to_division(self, division_id: int) -> bool:
         return self.division_id is not None and self.division_id == division_id
@@ -86,6 +93,7 @@ class SmsConfirmation:
     is_confirmed: bool
     created_at: datetime
     expires_at: datetime
+    confirmed_at: Optional[datetime] = None
 
     def verify(self, code: str, now: datetime) -> bool:
         if self.is_confirmed or now > self.expires_at:
@@ -93,16 +101,33 @@ class SmsConfirmation:
         if self.code != code:
             return False
         self.is_confirmed = True
+        self.confirmed_at = now
         return True
+
+    def attach_to_user(self, user_id: int) -> None:
+        self.user_id = user_id
 
 
 @dataclass
-class RegisterNdflPaymentCommand:
+class InitiateNdflPaymentCommand:
     amount: float
     paid_months_count: int
-    receipt_number: str
-    receipt_file_name: str
-    payment_date: datetime
+
+
+@dataclass
+class PaymentSessionInfo:
+    external_tx_id: str
+    payment_url: str
+
+
+@dataclass
+class GatewayReceiptResult:
+    is_paid: bool
+    receipt_number: str = ""
+    receipt_file_url: str = ""
+    receipt_content: bytes = b""
+    paid_at: Optional[datetime] = None
+    error_message: str = ""
 
 
 @dataclass
@@ -116,8 +141,6 @@ class NewDocument:
 class SubmitApplicationCommand:
     payment_id: int
     division_id: int
-    division_type: str
-    division_address: str
     entry_date: date
     stay_address: str
     passport_series: str
@@ -130,8 +153,6 @@ class SubmitRevisionCommand:
     application_id: int
     revision_request_id: int
     updated_division_id: int
-    updated_division_type: str
-    updated_division_address: str
     updated_entry_date: date
     updated_stay_address: str
     updated_passport_series: str
@@ -161,35 +182,67 @@ class EligibilityResult:
 
 
 @dataclass
+class SaveResult:
+    is_success: bool
+    application_id: Optional[int] = None
+    patent_id: Optional[int] = None
+    error_message: str = ""
+
+
+@dataclass
 class NdflPayment:
     id: Optional[int]
     applicant_id: int
     amount: float
     paid_months_count: int
+    external_tx_id: str
     receipt_number: str
     receipt_file_url: str
     payment_status: PaymentStatus
-    payment_date: datetime
+    payment_date: Optional[datetime]
     active_application_id: Optional[int] = None
+    receipt_content: bytes = b""
 
     @classmethod
-    def create_confirmed(
+    def create_pending(
         cls,
         applicant_id: int,
-        command: RegisterNdflPaymentCommand,
-        receipt_file_url: str,
+        amount: float,
+        paid_months_count: int,
     ) -> "NdflPayment":
         return cls(
             id=None,
             applicant_id=applicant_id,
-            amount=command.amount,
-            paid_months_count=command.paid_months_count,
-            receipt_number=command.receipt_number.strip(),
-            receipt_file_url=receipt_file_url,
-            payment_status=PaymentStatus.CONFIRMED,
-            payment_date=command.payment_date,
+            amount=amount,
+            paid_months_count=paid_months_count,
+            external_tx_id="",
+            receipt_number="",
+            receipt_file_url="",
+            payment_status=PaymentStatus.PENDING,
+            payment_date=None,
             active_application_id=None,
+            receipt_content=b"",
         )
+
+    def attach_external_tx(self, external_tx_id: str) -> None:
+        self.external_tx_id = external_tx_id.strip()
+
+    def mark_confirmed(
+        self,
+        receipt_number: str,
+        receipt_file_url: str,
+        payment_date: datetime,
+        receipt_content: bytes = b"",
+    ) -> None:
+        self.receipt_number = receipt_number.strip()
+        self.receipt_file_url = receipt_file_url.strip()
+        self.payment_date = payment_date
+        self.receipt_content = receipt_content
+        self.payment_status = PaymentStatus.CONFIRMED
+        self.active_application_id = None
+
+    def mark_failed(self) -> None:
+        self.payment_status = PaymentStatus.FAILED
 
     def is_available_for_application(self, applicant_id: int) -> bool:
         return (
@@ -200,7 +253,7 @@ class NdflPayment:
 
     def bind_to_application(self, application_id: int) -> None:
         if self.active_application_id is not None and self.active_application_id != application_id:
-            raise ValueError("Платёж НДФЛ уже заблокирован другим заявлением или выданным патентом.")
+            raise ValueError("Платеж НДФЛ уже используется другим заявлением.")
         self.active_application_id = application_id
 
     def release_lock_on_reject(self, application_id: int) -> None:
@@ -221,7 +274,7 @@ class ApplicationDocument:
     file_content: bytes = b""
 
     def mark_verified(self, verified: bool) -> None:
-        self.is_verified = verified
+        self.is_verified = bool(verified)
 
 
 @dataclass
@@ -269,11 +322,22 @@ class Patent:
     is_verified_by_applicant: bool = False
     is_data_correct: bool = False
 
-    def record_pickup(self, officer_id: int, verified: bool, is_correct: bool, now: datetime) -> None:
+    def record_pickup(
+        self,
+        officer_id: int,
+        verified: bool,
+        is_correct: bool,
+        now: datetime,
+    ) -> bool:
+        if self.picked_up_at is not None:
+            raise ValueError("Патент уже был выдан ранее.")
+        if not verified:
+            raise ValueError("Выдача возможна только после сверки данных заявителем.")
         self.issued_officer_id = officer_id
         self.picked_up_at = now
-        self.is_verified_by_applicant = verified
-        self.is_data_correct = is_correct
+        self.is_verified_by_applicant = True
+        self.is_data_correct = bool(is_correct)
+        return now.date() > self.pickup_deadline
 
     def apply_typo_correction(self, field_name: str, expected_value: str) -> None:
         cleaned = expected_value.strip()
@@ -288,7 +352,7 @@ class Patent:
         elif field_name == "territory":
             self.territory = cleaned
         else:
-            raise ValueError(f"Неизвестное поле патента для исправления: {field_name}")
+            raise ValueError(f"Неизвестное поле патента: {field_name}")
 
 
 @dataclass
@@ -307,6 +371,8 @@ class TypoCorrectionRequest:
     resolved_at: Optional[datetime] = None
 
     def resolve(self, officer_id: int, approved: bool, response_text: str, now: datetime) -> None:
+        if self.status != TypoRequestStatus.NEW:
+            raise ValueError("Обращение об опечатке уже рассмотрено.")
         self.officer_id = officer_id
         self.status = TypoRequestStatus.APPROVED if approved else TypoRequestStatus.REJECTED
         self.officer_response = response_text
@@ -348,22 +414,23 @@ class PatentApplication:
         cls,
         applicant_id: int,
         command: SubmitApplicationCommand,
+        division: Division,
         ndfl_payment: NdflPayment,
         deadline_info: DeadlineInfo,
         now: datetime,
     ) -> ChangeBundle:
         comment = "Заявление подано заявителем и поставлено в очередь подразделения."
         if deadline_info.is_overdue:
-            comment += " Зафиксировано нарушение 30-дневного срока подачи (п. 6.2)."
+            comment += " Зафиксировано нарушение срока подачи (п. 6.2)."
 
         app = cls(
             id=None,
             applicant_id=applicant_id,
             officer_id=None,
             ndfl_payment_id=ndfl_payment.id if ndfl_payment.id is not None else 0,
-            division_id=command.division_id,
-            division_type=command.division_type,
-            division_address=command.division_address,
+            division_id=division.id,
+            division_type=division.division_type,
+            division_address=division.address,
             entry_date=command.entry_date,
             stay_address=command.stay_address.strip(),
             passport_series=command.passport_series.strip(),
@@ -454,15 +521,17 @@ class PatentApplication:
         self,
         revision_request: RevisionRequest,
         command: SubmitRevisionCommand,
+        division: Division,
         deadline_info: DeadlineInfo,
         now: datetime,
     ) -> ChangeBundle:
         if self.current_status != ApplicationStatus.NEEDS_REVISION:
             raise ValueError("Повторная подача доступна только для заявлений в статусе NEEDS_REVISION.")
         prev = self.current_status
-        self.division_id = command.updated_division_id
-        self.division_type = command.updated_division_type
-        self.division_address = command.updated_division_address
+        self.officer_id = None
+        self.division_id = division.id
+        self.division_type = division.division_type
+        self.division_address = division.address
         self.entry_date = command.updated_entry_date
         self.stay_address = command.updated_stay_address.strip()
         self.passport_series = command.updated_passport_series.strip()
@@ -543,7 +612,7 @@ class PatentApplication:
             initiator_id=officer_id,
             previous_status=prev,
             new_status=ApplicationStatus.REJECTED,
-            comment=f"Отказано: {reason.strip()}. Историческая привязка платежа сохранена, блокировка на повторную подачу снята.",
+            comment=f"Отказано: {reason.strip()}. Блокировка платежа снята для повторной подачи.",
             changed_at=now,
         )
         return ChangeBundle(

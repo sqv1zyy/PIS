@@ -1,0 +1,59 @@
+<div class="card">
+  <h1>Регистрация заявителя</h1>
+  <p class="muted">Для подтверждения номера используется учебный SMS-код <strong>123456</strong>.</p>
+  <form method="post" action="/register">
+    <div class="form-grid">
+      <div class="field">
+        <label for="phone">Номер телефона</label>
+        <input id="phone" name="phone" type="tel" placeholder="+79991234567" value="{{PHONE}}" required>
+      </div>
+      <div class="field">
+        <label for="sms_code">SMS-код</label>
+        <input id="sms_code" name="sms_code" type="text" placeholder="123456" value="" maxlength="6" required>
+      </div>
+      <div class="field form-full">
+        <label for="full_name">ФИО полностью</label>
+        <input id="full_name" name="full_name" type="text" placeholder="Алиев Фарход Каримович" required>
+      </div>
+      <div class="field">
+        <label for="birth_date">Дата рождения</label>
+        <input id="birth_date" name="birth_date" type="date" value="1995-05-10" required>
+      </div>
+      <div class="field">
+        <label for="citizenship">Гражданство</label>
+        <select id="citizenship" name="citizenship" required>
+          {{CITIZENSHIP_OPTIONS}}
+        </select>
+      </div>
+      <div class="field">
+        <label for="passport_series">Серия паспорта</label>
+        <input id="passport_series" name="passport_series" type="text" placeholder="FA" required>
+      </div>
+      <div class="field">
+        <label for="passport_number">Номер паспорта</label>
+        <input id="passport_number" name="passport_number" type="text" placeholder="1234567" required>
+      </div>
+      <div class="field">
+        <label for="entry_date">Дата въезда в РФ</label>
+        <input id="entry_date" name="entry_date" type="date" value="{{DEFAULT_ENTRY_DATE}}" required>
+      </div>
+      <div class="field">
+        <label for="stay_address">Адрес пребывания в РФ</label>
+        <input id="stay_address" name="stay_address" type="text" placeholder="г. Тюмень, ул. Республики, д. 10" required>
+      </div>
+      <div class="field form-full">
+        <label>Особые категории (если есть)</label>
+        <div class="checks">
+          <label class="check-item"><input type="checkbox" name="is_hqs" value="1"> Высококвалифицированный специалист (ВКС)</label>
+          <label class="check-item"><input type="checkbox" name="is_hqs_family" value="1"> Член семьи ВКС</label>
+          <label class="check-item"><input type="checkbox" name="is_resettlement" value="1"> Участник программы переселения соотечественников</label>
+          <label class="check-item"><input type="checkbox" name="is_resettlement_family" value="1"> Член семьи участника программы переселения</label>
+        </div>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn btn-primary" type="submit">Зарегистрироваться</button>
+      <a class="btn btn-secondary" href="/login">Уже есть аккаунт</a>
+    </div>
+  </form>
+</div>
