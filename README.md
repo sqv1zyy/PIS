@@ -2,19 +2,23 @@
 
 ## Описание проекта
 
-Учебный аналог портала государственных услуг по дисциплине «Проектирование информационных систем» (Тема 6, пункты 6.1-6.3 дорожной карты):
+Учебный аналог портала государственных услуг по дисциплине «Проектирование информационных систем» (Тема 6, пункты 6.1–6.3 дорожной карты) на стеке **ASP.NET Core (.NET 10) + Entity Framework Core (SQLite)** и статическом фронтенде (`HTML + SCSS/CSS + модульный JS` без бизнес-логики в браузере):
 
-- **Пункт 6.1:** создание платежной сессии для авансового платежа НДФЛ, подтверждение операции в учебном банковском шлюзе, сохранение и выдача квитанции, проверка применимости услуги (граждане из таблицы `config_eligible_citizenships`, исключения: ВКС, члены семей ВКС, участники программы переселения и члены их семей).
-- **Пункт 6.2:** подбор и серверная проверка подразделения по территории обслуживания, перечень обязательных документов из БД, расчет срока подачи от даты въезда, очередь инспектора своего подразделения, отметка проверки документов, доработка заявления с выбором типов и загрузкой нескольких файлов, повторное использование платежа после отказа.
-- **Пункт 6.3:** выпуск патента с расчетом срока явки из БД, фиксация очной выдачи с обязательной сверкой данных и запретом повторной выдачи, фиксация превышения срока явки, атомарное исправление опечаток в одной транзакции.
+- **Пункт 6.1:** создание платёжной сессии авансового платежа НДФЛ (сумма рассчитывается на сервере по тарифу из БД), подтверждение операции в учебном банковском шлюзе, сохранение и выдача квитанции, серверная проверка применимости услуги (граждане из таблицы `config_eligible_citizenships`, исключения: ВКС, члены семей ВКС, участники программы переселения и члены их семей).
+- **Пункт 6.2:** подбор и серверная проверка подразделения по структурированной территории обслуживания (`serviced_cities`, `serviced_districts`), перечень обязательных документов из БД, расчёт крайнего срока подачи от даты въезда, очередь инспектора своего подразделения, отметка проверки документов (`SetDocumentVerification`), оптимистичная блокировка при изменении статуса, доработка заявления с выбором типов и загрузкой нескольких файлов (`OfficerId` сбрасывается, а просрочка пересчитывается относительно первоначальной `submittedAt`), повторное использование платежа после отказа.
+- **Пункт 6.3:** выпуск патента с серией, территорией и сроком явки из БД, фиксация очной выдачи с обязательной явной сверкой данных и запретом повторной выдачи, фиксация превышения срока явки, атомарное исправление опечаток в одной транзакции.
 
-Структура `solution/`:
-- `solution/domain/`: перечисления, сущности, правила и валидация;
-- `solution/infrastructure/`: миграции (`migrations.py`), потокобезопасный SQLite-репозиторий (`repository.py`), учебный платежный шлюз (`PaymentGatewayClient`);
-- `solution/application/`: сервисы (`AuthService`, `PatentApplicationService`, `PatentOfficerService`) и контроллеры (`AuthController`, `PatentController`, `OfficerController`);
-- `solution/web/`: HTTP-сервер (`server.py`), объект формы (`forms.py`), шаблонизатор (`templates.py`), модульные HTML-шаблоны в `templates/` и стили в `static/styles.css` (без JavaScript, только HTML и CSS).
+### Структура `solution/`
 
-Видеоотчет с демонстрацией полного сценария размещен в `report/demo.mp4`.
+Решение `solution/Patentator.sln` построено по слоистой архитектуре из `classes.md`:
+
+- `solution/Patentator.Domain/`: перечисления (`Role`, `PaymentStatus`, `ApplicationStatus`, `DocumentType`, `TypoRequestStatus`), доменные сущности (`Division`, `User`, `SmsConfirmation`, `Session`, `NdflPayment`, `PatentApplication`, `ApplicationDocument`, `RevisionRequest`, `StatusHistory`, `Patent`, `TypoCorrectionRequest`), политики и валидатор (`PatentRulesPolicy`, `ApplicationValidator`), контракты `ChangeBundle` и `SaveResult`.
+- `solution/Patentator.Application/`: интерфейсы (`IPatentRepository`, `IPaymentGatewayClient`), модели/DTO результатов и сервисы сценариев (`AuthService`, `PatentApplicationService`, `PatentOfficerService`).
+- `solution/Patentator.Infrastructure/`: `AppDbContext`, EF Core миграции со стартовым сидингом (`InitialCreate`), потокобезопасный `PatentRepository` (с транзакциями, оптимистичной блокировкой и атомарной привязкой платежа) и учебный банковский шлюз `PaymentGatewayClient`.
+- `solution/Patentator.Web/`: `Program.cs` (автоприменение миграций, DI, обработка ошибок `401`/`403`/`400`/`409`/`500`), REST API контроллеры (`AuthController`, `PatentController`, `OfficerController`, `BankGatewayController`), строгие DTO и статический фронтенд в `wwwroot/` (`index.html`, `styles/styles.scss`, `styles/styles.css`, модульный JS с классом `PatentApplicationForm`).
+- `solution/Patentator.Tests/`: unit- и HTTP интеграционные тесты (`xUnit` + `WebApplicationFactory`).
+
+Видеоотчёт с демонстрацией размещается в `report/demo.mp4`.
 
 ## Состав команды
 
@@ -26,33 +30,34 @@
 ## Инструкция по запуску
 
 ### Требования
-- Python 3.10+ (используется только стандартная библиотека Python, сторонние пакеты не требуются).
+- **.NET SDK 10.0** (`dotnet --version`).
 
 ### Миграции БД (SQLite)
 
-При запуске сервера миграции применяются автоматически. При необходимости их можно выполнить отдельно:
+При запуске `Patentator.Web` миграции EF Core применяются автоматически (файл БД по умолчанию создаётся в `solution/data/patentator.db`). При необходимости можно применить миграции вручную:
 
 ```bash
-python -m solution.infrastructure.migrations --db solution/data/patentator.db
+cd solution
+dotnet ef database update --project Patentator.Infrastructure --startup-project Patentator.Infrastructure
 ```
 
 ### Запуск веб-приложения
 
 ```bash
-python solution/main.py --host 127.0.0.1 --port 8000
+dotnet run --project solution/Patentator.Web --urls http://127.0.0.1:8000
 ```
 
 После запуска откройте в браузере: `http://127.0.0.1:8000`.
 
 ### Вход в систему (роли и SMS-код)
 - Учебный SMS-код для регистрации и входа: `123456`.
-- **Заявитель:** регистрация доступна по ссылке `/register`.
-- **Сотрудники МВД / ПВС МВД (засеваются миграцией `002_seed_initial_data`):**
+- **Заявитель:** регистрация доступна на странице `#/register`.
+- **Сотрудники МВД / ПВС МВД (засеваются миграцией `InitialCreate`):**
   - `+79001110001`: ОВМ УМВД по г. Тюмени;
   - `+79001110002`: Филиал ФГУП ПВС МВД России по Тюменской области.
 
 ### Запуск автотестов
 
 ```bash
-python -m unittest discover -s solution/tests -v
+dotnet test solution/Patentator.sln --verbosity normal
 ```
