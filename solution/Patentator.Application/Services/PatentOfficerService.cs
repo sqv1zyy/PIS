@@ -86,6 +86,20 @@ public class PatentOfficerService(IPatentRepository repo)
         return doc;
     }
 
+    public async Task<NdflPayment?> GetPaymentReceiptForOfficerAsync(int officerId, int paymentId, CancellationToken ct = default)
+    {
+        var officer = await RequireOfficerDivisionAsync(officerId, ct);
+        var payment = await repo.FindPaymentByIdAsync(paymentId, includeReceiptContent: true, ct);
+        if (payment is null || payment.ReceiptContent.Length == 0)
+        {
+            return null;
+        }
+
+        var apps = await repo.GetApplicationsByApplicantIdAsync(payment.ApplicantId, ct);
+        var allowed = apps.Any(a => a.DivisionId == officer.DivisionId!.Value && a.NdflPaymentId == payment.Id);
+        return allowed ? payment : null;
+    }
+
     public async Task<ReviewResult> StartReviewAsync(int officerId, int appId, CancellationToken ct = default)
     {
         var officer = await RequireOfficerDivisionAsync(officerId, ct);

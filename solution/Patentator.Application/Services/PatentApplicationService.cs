@@ -19,7 +19,20 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
     public Task<IReadOnlyList<NdflPayment>> GetApplicantPaymentsAsync(int applicantId, CancellationToken ct = default) =>
         repo.GetPaymentsByApplicantIdAsync(applicantId, ct);
 
-    public async Task<NdflPayment?> GetPaymentReceiptAsync(int applicantId, int paymentId, CancellationToken ct = default)
+    public Task<IReadOnlyList<RequiredDocumentInfo>> GetRulesRequiredDocumentsAsync(CancellationToken ct = default) =>
+        repo.ListRequiredDocumentsAsync(ct);
+
+    public async Task<PublicRulesSummaryView> GetPublicRulesSummaryAsync(CancellationToken ct = default)
+    {
+        var config = await repo.GetRulesConfigAsync(ct);
+        return new PublicRulesSummaryView(
+            config.NdflMonthlyRate,
+            config.MaxPaidMonths,
+            config.SubmissionDeadlineDays,
+            config.PickupDeadlineDays);
+    }
+
+    public async Task<NdflPayment?> GetPaymentReceiptForApplicantAsync(int applicantId, int paymentId, CancellationToken ct = default)
     {
         var payment = await repo.FindPaymentByIdAsync(paymentId, includeReceiptContent: true, ct);
         if (payment is null || payment.ApplicantId != applicantId || payment.ReceiptContent.Length == 0)
@@ -29,6 +42,21 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
 
         return payment;
     }
+
+    public async Task<bool> PaymentExistsWithReceiptAsync(int paymentId, CancellationToken ct = default)
+    {
+        var payment = await repo.FindPaymentByIdAsync(paymentId, includeReceiptContent: true, ct);
+        return payment is not null && payment.ReceiptContent.Length > 0;
+    }
+
+    public async Task<bool> ApplicantOwnsApplicationAsync(int applicantId, int appId, CancellationToken ct = default)
+    {
+        var app = await repo.GetByIdAsync(appId, ct);
+        return app is not null && app.ApplicantId == applicantId;
+    }
+
+    public async Task<bool> DocumentExistsAsync(int docId, CancellationToken ct = default) =>
+        await repo.GetDocumentByIdAsync(docId, ct) is not null;
 
     public async Task<AccessCheckView> GetAccessCheckAsync(int applicantId, DateOnly? currentDate = null, CancellationToken ct = default)
     {

@@ -130,3 +130,9 @@ public sealed record PatentDetailsView(
     Patent Patent,
     bool CanReportTypo,
     IReadOnlyList<TypoCorrectionRequest> TypoRequests);
+
+public sealed record PublicRulesSummaryView(
+    decimal NdflMonthlyRate,
+    int MaxPaidMonths,
+    int SubmissionDeadlineDays,
+    int PickupDeadlineDays);
