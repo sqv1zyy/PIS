@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, quote, urlparse
 
 from solution.application.controllers import AuthController, OfficerController, PatentController
 from solution.application.services import (
+    AuthenticationError,
     AuthService,
     PatentApplicationService,
     PatentOfficerService,
@@ -120,6 +121,15 @@ def _flash_box(kind: str, message: str) -> str:
         return ""
     css = {"ok": "alert-success", "err": "alert-error", "warn": "alert-warn"}.get(kind, "alert-info")
     return f'<div class="alert {css}">{esc(message)}</div>'
+
+
+def _require_bool(data: dict, key: str) -> bool:
+    if key not in data:
+        raise ValueError(f"Отсутствует обязательное логическое поле: {key}")
+    val = data[key]
+    if not isinstance(val, bool):
+        raise ValueError(f"Поле {key} должно иметь логический тип (true/false)")
+    return val
 
 
 class PatentAppContext:
@@ -390,21 +400,17 @@ def create_handler_class(ctx: PatentAppContext):
                     f"</div>"
                     for dt, label in access.required_documents
                 )
-                form_block = (
-                    '<form method="post" action="/applications/new" enctype="multipart/form-data">'
-                    '<div class="form-grid">'
-                    f'<div class="field form-full"><label for="payment_id">Авансовый платеж НДФЛ</label><select id="payment_id" name="payment_id" required>{pay_opts}</select></div>'
-                    f'<div class="field form-full"><label for="division_id">Подразделение МВД / ПВС (подобранные по адресу)</label><select id="division_id" name="division_id" required>{div_opts}</select></div>'
-                    f'<div class="field"><label for="entry_date">Дата въезда</label><input id="entry_date" name="entry_date" type="date" value="{esc(user.entry_date)}" readonly required></div>'
-                    f'<div class="field"><label for="stay_address">Адрес пребывания в РФ</label><input id="stay_address" name="stay_address" type="text" value="{esc(user.stay_address)}" required></div>'
-                    f'<div class="field"><label for="passport_series">Серия паспорта</label><input id="passport_series" name="passport_series" type="text" value="{esc(user.passport_series)}" required></div>'
-                    f'<div class="field"><label for="passport_number">Номер паспорта</label><input id="passport_number" name="passport_number" type="text" value="{esc(user.passport_number)}" required></div>'
-                    f"{doc_inputs}"
-                    "</div>"
-                    '<div class="actions">'
-                    '<button class="btn btn-primary" type="submit">Подать заявление</button>'
-                    '<a class="btn btn-secondary" href="/applicant">Назад</a>'
-                    "</div></form>"
+                form_block = render_template(
+                    "application_fields.html",
+                    {
+                        "PAYMENT_OPTIONS": pay_opts,
+                        "DIVISION_OPTIONS": div_opts,
+                        "ENTRY_DATE": esc(user.entry_date),
+                        "STAY_ADDRESS": esc(user.stay_address),
+                        "PASSPORT_SERIES": esc(user.passport_series),
+                        "PASSPORT_NUMBER": esc(user.passport_number),
+                        "DOC_INPUTS": doc_inputs,
+                    },
                 )
             body = render_template(
                 "application_form.html",
@@ -454,21 +460,20 @@ def create_handler_class(ctx: PatentAppContext):
             if not typos:
                 typos_block = '<p class="muted">Открытых обращений об опечатках нет.</p>'
             else:
-                t_parts = []
-                for t in typos:
-                    t_parts.append(
-                        f'<div class="card" style="box-shadow:none;">'
-                        f'<h3>Обращение #{t.id} (патент #{t.patent_id}) <span class="badge badge-new">NEW</span></h3>'
-                        f'<p>Поле: <strong>{esc(t.field_name)}</strong> | Было: <code>{esc(t.current_value)}</code> | Станет: <code>{esc(t.expected_value)}</code></p>'
-                        f'<p class="muted">{esc(t.typo_description)}</p>'
-                        f'<form method="post" action="/officer/typos/{t.id}/resolve">'
-                        f'<div class="field"><label for="comment_{t.id}">Ответ инспектора</label>'
-                        f'<input id="comment_{t.id}" name="comment" type="text" placeholder="Комментарий к решению"></div>'
-                        f'<div class="actions">'
-                        f'<button class="btn btn-success btn-sm" name="decision" value="approve" type="submit">Подтвердить и исправить</button>'
-                        f'<button class="btn btn-danger btn-sm" name="decision" value="reject" type="submit">Отклонить</button>'
-                        f"</div></form></div>"
+                t_parts = [
+                    render_template(
+                        "officer_typo_card.html",
+                        {
+                            "TYPO_ID": esc(t.id),
+                            "PATENT_ID": esc(t.patent_id),
+                            "FIELD_NAME": esc(t.field_name),
+                            "CURRENT_VALUE": esc(t.current_value),
+                            "EXPECTED_VALUE": esc(t.expected_value),
+                            "DESCRIPTION": esc(t.typo_description),
+                        },
                     )
+                    for t in typos
+                ]
                 typos_block = "".join(t_parts)
 
             body = render_template(
@@ -518,28 +523,9 @@ def create_handler_class(ctx: PatentAppContext):
             )
 
             if app.current_status == ApplicationStatus.SUBMITTED:
-                decisions_block = (
-                    f'<form method="post" action="/officer/applications/{app.id}/start-review">'
-                    '<button class="btn btn-primary" type="submit">Взять на рассмотрение</button></form>'
-                )
+                decisions_block = render_template("officer_start_review.html", {"APP_ID": esc(app.id)})
             elif app.current_status == ApplicationStatus.UNDER_REVIEW:
-                decisions_block = (
-                    '<div class="split">'
-                    f'<form method="post" action="/officer/applications/{app.id}/request-revision">'
-                    '<div class="field"><label for="instructions">Замечания для доработки</label>'
-                    '<textarea id="instructions" name="instructions" rows="3" required></textarea></div>'
-                    '<div class="actions"><button class="btn btn-warn" type="submit">Вернуть на доработку</button></div>'
-                    "</form>"
-                    f'<form method="post" action="/officer/applications/{app.id}/reject">'
-                    '<div class="field"><label for="reason">Причина отказа</label>'
-                    '<textarea id="reason" name="reason" rows="3" required></textarea></div>'
-                    '<div class="actions"><button class="btn btn-danger" type="submit">Отказать</button></div>'
-                    "</form>"
-                    "</div>"
-                    '<hr style="border:none;border-top:1px solid #d8e1ee;margin:16px 0;">'
-                    f'<form method="post" action="/officer/applications/{app.id}/approve">'
-                    '<button class="btn btn-success" type="submit">Одобрить и сформировать патент</button></form>'
-                )
+                decisions_block = render_template("officer_decisions.html", {"APP_ID": esc(app.id)})
             else:
                 decisions_block = f'<p class="muted">Текущий статус: {esc(STATUS_LABELS.get(app.current_status.value, app.current_status.value))}. {esc(app.decision_comment)}</p>'
 
@@ -555,17 +541,15 @@ def create_handler_class(ctx: PatentAppContext):
                         f'данные корректны: {"да" if p.is_data_correct else "нет"}.</div>'
                     )
                 else:
-                    patent_block = (
-                        f'<p>Патент <strong>{esc(p.series)} {esc(p.number)}</strong>. '
-                        f'Предельный срок явки: <strong>{esc(p.pickup_deadline)}</strong>.</p>'
-                        f'<form method="post" action="/officer/patents/{p.id}/pickup">'
-                        f'<input type="hidden" name="application_id" value="{app.id}">'
-                        '<div class="checks">'
-                        '<label class="check-item"><input type="checkbox" name="is_verified_by_applicant" value="1" required> Заявитель сверил персональные данные</label>'
-                        '<label class="check-item"><input type="checkbox" name="is_data_correct" value="1" checked> Данные в патенте корректны</label>'
-                        "</div>"
-                        '<div class="actions"><button class="btn btn-primary" type="submit">Зафиксировать очную выдачу</button></div>'
-                        "</form>"
+                    patent_block = render_template(
+                        "officer_pickup_form.html",
+                        {
+                            "SERIES": esc(p.series),
+                            "NUMBER": esc(p.number),
+                            "PICKUP_DEADLINE": esc(p.pickup_deadline),
+                            "PATENT_ID": esc(p.id),
+                            "APP_ID": esc(app.id),
+                        },
                     )
 
             hist_html = "".join(
@@ -674,7 +658,14 @@ def create_handler_class(ctx: PatentAppContext):
                     if not auth.is_success:
                         self._redirect("/login?err=" + quote(auth.error_message))
                         return
-                    body = render_template("payment_form.html", {})
+                    config = ctx.repo.get_rules_config()
+                    body = render_template(
+                        "payment_form.html",
+                        {
+                            "MONTHLY_RATE": f"{config.ndfl_monthly_rate:.2f}",
+                            "MAX_MONTHS": str(config.max_paid_months),
+                        },
+                    )
                     self._send_html(HTTPStatus.OK, render_page("Оплата НДФЛ", body, self._nav_for_user(Role.APPLICANT), flash))
                     return
 
@@ -924,12 +915,16 @@ def create_handler_class(ctx: PatentAppContext):
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Маршрут не найден"})
+            except AuthenticationError as exc:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": str(exc)})
             except PermissionError as exc:
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except Exception as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            finally:
+                ctx.repo.close_current_thread_connection()
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
@@ -940,12 +935,16 @@ def create_handler_class(ctx: PatentAppContext):
                     self._handle_html_post(path, token)
                     return
                 self._handle_api_post(path, token)
+            except AuthenticationError as exc:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": str(exc)})
             except PermissionError as exc:
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
             except (ValueError, KeyError, json.JSONDecodeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except Exception as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            finally:
+                ctx.repo.close_current_thread_connection()
 
         def _handle_html_post(self, path: str, token: str) -> None:
             fields, files = self._read_form()
@@ -1001,7 +1000,6 @@ def create_handler_class(ctx: PatentAppContext):
 
             if path == "/payments/new":
                 cmd = InitiateNdflPaymentCommand(
-                    amount=float(_field_val(fields, "amount", "0")),
                     paid_months_count=int(_field_val(fields, "paid_months_count", "1")),
                 )
                 res = ctx.application_form.initiate_ndfl_payment(token, cmd)
@@ -1175,13 +1173,13 @@ def create_handler_class(ctx: PatentAppContext):
         def _handle_api_post(self, path: str, token: str) -> None:
             data = self._read_json_body()
 
-            if path == "/api/auth/request-sms":
+            if path == "/api/sms-confirmations":
                 res = ctx.auth_controller.request_sms_code(data.get("phone", ""))
-                status = HTTPStatus.OK if res.is_success else _status_from_error_code(res.error_code)
+                status = HTTPStatus.CREATED if res.is_success else _status_from_error_code(res.error_code)
                 self._send_json(status, res)
                 return
 
-            if path == "/api/auth/register":
+            if path == "/api/users":
                 cmd = RegisterProfileCommand(
                     phone=data["phone"],
                     sms_code=data["sms_code"],
@@ -1190,10 +1188,10 @@ def create_handler_class(ctx: PatentAppContext):
                     citizenship=data["citizenship"],
                     passport_series=data["passport_series"],
                     passport_number=data["passport_number"],
-                    is_hqs=bool(data.get("is_hqs", False)),
-                    is_hqs_family=bool(data.get("is_hqs_family", False)),
-                    is_resettlement=bool(data.get("is_resettlement", False)),
-                    is_resettlement_family=bool(data.get("is_resettlement_family", False)),
+                    is_hqs=_require_bool(data, "is_hqs") if "is_hqs" in data else False,
+                    is_hqs_family=_require_bool(data, "is_hqs_family") if "is_hqs_family" in data else False,
+                    is_resettlement=_require_bool(data, "is_resettlement") if "is_resettlement" in data else False,
+                    is_resettlement_family=_require_bool(data, "is_resettlement_family") if "is_resettlement_family" in data else False,
                     entry_date=date.fromisoformat(data["entry_date"]),
                     stay_address=data["stay_address"],
                 )
@@ -1202,15 +1200,14 @@ def create_handler_class(ctx: PatentAppContext):
                 self._send_json(status, res)
                 return
 
-            if path == "/api/auth/login":
+            if path == "/api/sessions":
                 res = ctx.auth_controller.login(data.get("phone", ""), data.get("sms_code", ""))
-                status = HTTPStatus.OK if res.is_success else _status_from_error_code(res.error_code)
+                status = HTTPStatus.CREATED if res.is_success else _status_from_error_code(res.error_code)
                 self._send_json(status, res)
                 return
 
             if path == "/api/applicant/payments":
                 cmd = InitiateNdflPaymentCommand(
-                    amount=float(data["amount"]),
                     paid_months_count=int(data.get("paid_months_count", 1)),
                 )
                 res = ctx.application_form.initiate_ndfl_payment(token, cmd)
@@ -1299,10 +1296,11 @@ def create_handler_class(ctx: PatentAppContext):
 
             doc_ver_match = re.fullmatch(r"/api/documents/(\d+)/verification", path)
             if doc_ver_match:
+                is_ver = _require_bool(data, "is_verified")
                 res = ctx.officer_controller.set_document_verification(
                     token,
                     int(doc_ver_match.group(1)),
-                    bool(data.get("is_verified", True)),
+                    is_ver,
                 )
                 status = HTTPStatus.OK if res.is_success else _status_from_error_code(res.error_code)
                 self._send_json(status, res)
@@ -1327,11 +1325,13 @@ def create_handler_class(ctx: PatentAppContext):
 
             pickup_match = re.fullmatch(r"/api/patents/(\d+)/pickup", path)
             if pickup_match:
+                verified = _require_bool(data, "is_verified_by_applicant")
+                correct = _require_bool(data, "is_data_correct")
                 res = ctx.officer_controller.record_patent_pickup(
                     token,
                     int(pickup_match.group(1)),
-                    bool(data.get("is_verified_by_applicant", False)),
-                    bool(data.get("is_data_correct", False)),
+                    verified,
+                    correct,
                 )
                 status = HTTPStatus.OK if res.is_success else _status_from_error_code(res.error_code)
                 self._send_json(status, res)
@@ -1339,10 +1339,11 @@ def create_handler_class(ctx: PatentAppContext):
 
             typo_res_match = re.fullmatch(r"/api/typos/(\d+)/resolution", path)
             if typo_res_match:
+                is_approved = _require_bool(data, "is_approved")
                 res = ctx.officer_controller.resolve_typo_request(
                     token,
                     int(typo_res_match.group(1)),
-                    bool(data.get("is_approved", True)),
+                    is_approved,
                     data.get("comment", ""),
                 )
                 status = HTTPStatus.OK if res.is_success else _status_from_error_code(res.error_code)

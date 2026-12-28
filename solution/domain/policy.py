@@ -36,6 +36,9 @@ class PatentRulesPolicy:
             ),
         )
 
+    def calculate_ndfl_amount(self, paid_months_count: int) -> float:
+        return round(self.config.ndfl_monthly_rate * paid_months_count, 2)
+
     def calculate_deadline(self, entry_date: date, current_date: date) -> DeadlineInfo:
         due_date = entry_date + timedelta(days=self.config.submission_deadline_days)
         return DeadlineInfo(due_date=due_date, is_overdue=current_date > due_date)
@@ -48,13 +51,14 @@ class ApplicationValidator:
     def __init__(self, config: PatentRulesConfig):
         self.config = config
 
-    @staticmethod
-    def validate_payment_initiation(command: InitiateNdflPaymentCommand) -> ValidationResult:
+    def validate_payment_initiation(self, command: InitiateNdflPaymentCommand) -> ValidationResult:
         errors: List[str] = []
-        if command.amount <= 0:
-            errors.append("Сумма авансового платежа НДФЛ должна быть положительной.")
-        if command.paid_months_count < 1 or command.paid_months_count > 12:
-            errors.append("Количество оплаченных месяцев должно быть от 1 до 12.")
+        if command.paid_months_count < 1 or command.paid_months_count > self.config.max_paid_months:
+            errors.append(
+                f"Количество оплаченных месяцев должно быть от 1 до {self.config.max_paid_months}."
+            )
+        if self.config.ndfl_monthly_rate <= 0:
+            errors.append("Тариф аванса НДФЛ не настроен в конфигурации.")
         return ValidationResult(is_valid=not errors, field_errors=errors)
 
     def validate(self, command: SubmitApplicationCommand, division: Division) -> ValidationResult:

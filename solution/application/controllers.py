@@ -7,6 +7,7 @@ from solution.application.services import (
     AccessCheckView,
     ApplicationCardView,
     ApplicationSummaryView,
+    AuthenticationError,
     AuthResult,
     AuthService,
     DecisionResult,
@@ -64,10 +65,15 @@ class PatentController:
         self.app_service = app_service
         self.repo = repo
 
+    def _raise_auth(self, auth: AuthResult) -> None:
+        if auth.error_code == "UNAUTHORIZED":
+            raise AuthenticationError(auth.error_message)
+        raise PermissionError(auth.error_message)
+
     def get_access_check(self, session_token: str) -> AccessCheckView:
         auth = self.auth_service.require_applicant(session_token)
         if not auth.is_success or auth.user_id is None:
-            raise PermissionError(auth.error_message)
+            self._raise_auth(auth)
         return self.app_service.get_access_check(auth.user_id)
 
     def list_divisions(self) -> List[Division]:
@@ -76,7 +82,7 @@ class PatentController:
     def list_divisions_by_stay_address(self, session_token: str, stay_address: str) -> List[Division]:
         auth = self.auth_service.require_applicant(session_token)
         if not auth.is_success or auth.user_id is None:
-            raise PermissionError(auth.error_message)
+            self._raise_auth(auth)
         return self.repo.find_divisions_by_territory(stay_address)
 
     def initiate_ndfl_payment(
@@ -110,7 +116,7 @@ class PatentController:
     def get_applicant_payments(self, session_token: str) -> List[NdflPayment]:
         auth = self.auth_service.require_applicant(session_token)
         if not auth.is_success or auth.user_id is None:
-            raise PermissionError(auth.error_message)
+            self._raise_auth(auth)
         return self.repo.get_payments_by_applicant_id(auth.user_id)
 
     def submit_application(
@@ -131,7 +137,7 @@ class PatentController:
     def get_open_revision_request(self, session_token: str, app_id: int) -> Optional[RevisionRequest]:
         auth = self.auth_service.require_applicant(session_token)
         if not auth.is_success or auth.user_id is None:
-            raise PermissionError(auth.error_message)
+            self._raise_auth(auth)
         app = self.repo.get_by_id(app_id)
         if app is None or app.applicant_id != auth.user_id:
             raise PermissionError("Заявление не найдено или недоступно.")
@@ -155,7 +161,7 @@ class PatentController:
     def get_applicant_applications(self, session_token: str) -> List[Dict[str, Any]]:
         auth = self.auth_service.require_applicant(session_token)
         if not auth.is_success or auth.user_id is None:
-            raise PermissionError(auth.error_message)
+            self._raise_auth(auth)
         apps = self.repo.get_applications_by_applicant_id(auth.user_id)
         items: List[Dict[str, Any]] = []
         for app in apps:
@@ -173,7 +179,7 @@ class PatentController:
     def get_application_history(self, session_token: str, app_id: int) -> List[StatusHistory]:
         auth = self.auth_service.require_applicant(session_token)
         if not auth.is_success or auth.user_id is None:
-            raise PermissionError(auth.error_message)
+            self._raise_auth(auth)
         app = self.repo.get_by_id(app_id)
         if app is None or app.applicant_id != auth.user_id:
             raise PermissionError("Заявление не найдено или недоступно.")
@@ -182,13 +188,13 @@ class PatentController:
     def get_applicant_patents(self, session_token: str) -> List[Patent]:
         auth = self.auth_service.require_applicant(session_token)
         if not auth.is_success or auth.user_id is None:
-            raise PermissionError(auth.error_message)
+            self._raise_auth(auth)
         return self.repo.get_patents_by_applicant_id(auth.user_id)
 
     def get_patent_details(self, session_token: str, patent_id: int) -> PatentDetailsView:
         auth = self.auth_service.require_applicant(session_token)
         if not auth.is_success or auth.user_id is None:
-            raise PermissionError(auth.error_message)
+            self._raise_auth(auth)
         patent = self.repo.get_patent_by_id(patent_id)
         if patent is None or patent.applicant_id != auth.user_id:
             raise PermissionError("Патент не найден или недоступен.")
@@ -217,16 +223,21 @@ class OfficerController:
         self.officer_service = officer_service
         self.repo = repo
 
+    def _raise_auth(self, auth: AuthResult) -> None:
+        if auth.error_code == "UNAUTHORIZED":
+            raise AuthenticationError(auth.error_message)
+        raise PermissionError(auth.error_message)
+
     def list_pending_applications(self, session_token: str) -> List[ApplicationSummaryView]:
         auth = self.auth_service.require_officer(session_token)
         if not auth.is_success or auth.user_id is None:
-            raise PermissionError(auth.error_message)
+            self._raise_auth(auth)
         return self.officer_service.get_pending_queue(auth.user_id)
 
     def get_application_card(self, session_token: str, app_id: int) -> ApplicationCardView:
         auth = self.auth_service.require_officer(session_token)
         if not auth.is_success or auth.user_id is None:
-            raise PermissionError(auth.error_message)
+            self._raise_auth(auth)
         card = self.officer_service.get_application_details(auth.user_id, app_id)
         if card is None:
             raise PermissionError("Заявление не найдено в вашем подразделении.")
@@ -308,7 +319,7 @@ class OfficerController:
     def list_division_typos(self, session_token: str) -> List[TypoCorrectionRequest]:
         auth = self.auth_service.require_officer(session_token)
         if not auth.is_success or auth.user_id is None:
-            raise PermissionError(auth.error_message)
+            self._raise_auth(auth)
         officer = self.repo.find_officer_by_id(auth.user_id)
         if officer is None or officer.division_id is None:
             raise PermissionError("Инспектор не привязан к подразделению.")

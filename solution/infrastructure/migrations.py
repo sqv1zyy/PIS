@@ -276,9 +276,70 @@ def _migration_002_seed_initial_data(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_003_structured_divisions_and_rules(conn: sqlite3.Connection) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(divisions)").fetchall()}
+    if "serviced_cities" not in cols:
+        conn.execute("ALTER TABLE divisions ADD COLUMN serviced_cities TEXT NOT NULL DEFAULT ''")
+    if "serviced_districts" not in cols:
+        conn.execute("ALTER TABLE divisions ADD COLUMN serviced_districts TEXT NOT NULL DEFAULT ''")
+    if "patent_series" not in cols:
+        conn.execute("ALTER TABLE divisions ADD COLUMN patent_series TEXT NOT NULL DEFAULT ''")
+    if "patent_territory" not in cols:
+        conn.execute("ALTER TABLE divisions ADD COLUMN patent_territory TEXT NOT NULL DEFAULT ''")
+
+    conn.execute(
+        """
+        UPDATE divisions
+        SET serviced_cities = ?, serviced_districts = ?, patent_series = ?, patent_territory = ?
+        WHERE id = 1
+        """,
+        (
+            "Тюмень",
+            "Центральный, Калининский, Ленинский, Восточный",
+            "72",
+            "Тюменская область",
+        ),
+    )
+    conn.execute(
+        """
+        UPDATE divisions
+        SET serviced_cities = ?, serviced_districts = ?, patent_series = ?, patent_territory = ?
+        WHERE id = 2
+        """,
+        (
+            "Тюмень, Тобольск, Ишим, Ялуторовск",
+            "Центральный, Калининский, Ленинский, Восточный",
+            "72",
+            "Тюменская область",
+        ),
+    )
+
+    conn.executemany(
+        "INSERT OR IGNORE INTO config_rules (rule_key, rule_value) VALUES (?, ?)",
+        [
+            ("ndfl_monthly_rate", "6500"),
+            ("max_paid_months", "12"),
+        ],
+    )
+
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_ndfl_payments_receipt_unique
+        ON ndfl_payments(receipt_number) WHERE receipt_number != ''
+        """
+    )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_ndfl_payments_tx_unique
+        ON ndfl_payments(external_tx_id) WHERE external_tx_id != ''
+        """
+    )
+
+
 MIGRATIONS = [
     ("001_initial_schema", _migration_001_initial_schema),
     ("002_seed_initial_data", _migration_002_seed_initial_data),
+    ("003_structured_divisions_and_rules", _migration_003_structured_divisions_and_rules),
 ]
 
 

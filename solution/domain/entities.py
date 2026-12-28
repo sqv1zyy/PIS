@@ -18,6 +18,8 @@ class PatentRulesConfig:
     eligible_citizenships: FrozenSet[str]
     submission_deadline_days: int
     pickup_deadline_days: int
+    ndfl_monthly_rate: float
+    max_paid_months: int
     required_doc_types: FrozenSet[DocumentType]
 
 
@@ -28,14 +30,26 @@ class Division:
     name: str
     address: str
     serviced_territory: str
+    serviced_cities: str = ""
+    serviced_districts: str = ""
+    patent_series: str = "72"
+    patent_territory: str = ""
 
     def serves_address(self, stay_address: str) -> bool:
         normalized_address = stay_address.strip().lower()
-        normalized_territory = self.serviced_territory.strip().lower()
-        if not normalized_address or not normalized_territory:
+        if not normalized_address:
             return False
-        tokens = [part.strip() for part in normalized_territory.split(",") if part.strip()]
-        return any(token in normalized_address for token in tokens)
+        cities = [c.strip().lower() for c in self.serviced_cities.split(",") if c.strip()]
+        if not cities:
+            return False
+        city_match = any(city in normalized_address for city in cities)
+        if not city_match:
+            return False
+        if "район" in normalized_address or " р-н" in normalized_address:
+            districts = [d.strip().lower() for d in self.serviced_districts.split(",") if d.strip()]
+            if districts and not any(district in normalized_address for district in districts):
+                return False
+        return True
 
 
 @dataclass
@@ -110,8 +124,8 @@ class SmsConfirmation:
 
 @dataclass
 class InitiateNdflPaymentCommand:
-    amount: float
     paid_months_count: int
+    amount: Optional[float] = None
 
 
 @dataclass
@@ -234,14 +248,17 @@ class NdflPayment:
         payment_date: datetime,
         receipt_content: bytes = b"",
     ) -> None:
+        if self.payment_status == PaymentStatus.CONFIRMED:
+            return
         self.receipt_number = receipt_number.strip()
         self.receipt_file_url = receipt_file_url.strip()
         self.payment_date = payment_date
         self.receipt_content = receipt_content
         self.payment_status = PaymentStatus.CONFIRMED
-        self.active_application_id = None
 
     def mark_failed(self) -> None:
+        if self.payment_status == PaymentStatus.CONFIRMED:
+            return
         self.payment_status = PaymentStatus.FAILED
 
     def is_available_for_application(self, applicant_id: int) -> bool:
@@ -387,6 +404,8 @@ class ChangeBundle:
     history_record: Optional[StatusHistory] = None
     revision_request: Optional[RevisionRequest] = None
     generated_patent: Optional[Patent] = None
+    expected_status: Optional[ApplicationStatus] = None
+    expected_officer_id: Optional[int] = None
 
 
 @dataclass
@@ -472,6 +491,10 @@ class PatentApplication:
             history_record=history,
         )
 
+    def _require_assigned_officer(self, officer_id: int) -> None:
+        if self.officer_id is None or self.officer_id != officer_id:
+            raise ValueError("Решение может принять только назначенный инспектор.")
+
     def start_review(self, officer_id: int, now: datetime) -> ChangeBundle:
         if self.current_status != ApplicationStatus.SUBMITTED:
             raise ValueError("Взять на проверку можно только заявление в статусе SUBMITTED.")
@@ -488,13 +511,17 @@ class PatentApplication:
             comment="Инспектор принял заявление к рассмотрению.",
             changed_at=now,
         )
-        return ChangeBundle(application=self, history_record=history)
+        return ChangeBundle(
+            application=self,
+            history_record=history,
+            expected_status=prev,
+        )
 
     def request_revision(self, officer_id: int, instructions: str, now: datetime) -> ChangeBundle:
         if self.current_status != ApplicationStatus.UNDER_REVIEW:
             raise ValueError("Запросить доработку можно только на этапе рассмотрения.")
+        self._require_assigned_officer(officer_id)
         prev = self.current_status
-        self.officer_id = officer_id
         self.current_status = ApplicationStatus.NEEDS_REVISION
         self.decision_comment = instructions.strip()
         self.updated_at = now
@@ -515,7 +542,13 @@ class PatentApplication:
             comment=f"Запрошена доработка: {instructions.strip()}",
             changed_at=now,
         )
-        return ChangeBundle(application=self, history_record=history, revision_request=rev)
+        return ChangeBundle(
+            application=self,
+            history_record=history,
+            revision_request=rev,
+            expected_status=prev,
+            expected_officer_id=officer_id,
+        )
 
     def resubmit_with_revision(
         self,
@@ -571,13 +604,14 @@ class PatentApplication:
             documents=docs,
             history_record=history,
             revision_request=revision_request,
+            expected_status=prev,
         )
 
     def approve(self, officer_id: int, patent: Patent, now: datetime) -> ChangeBundle:
         if self.current_status != ApplicationStatus.UNDER_REVIEW:
             raise ValueError("Одобрить можно только заявление в статусе UNDER_REVIEW.")
+        self._require_assigned_officer(officer_id)
         prev = self.current_status
-        self.officer_id = officer_id
         self.current_status = ApplicationStatus.APPROVED
         self.decision_comment = f"Одобрено. Оформлен патент {patent.series} {patent.number}."
         self.updated_at = now
@@ -594,13 +628,15 @@ class PatentApplication:
             application=self,
             history_record=history,
             generated_patent=patent,
+            expected_status=prev,
+            expected_officer_id=officer_id,
         )
 
     def reject(self, officer_id: int, reason: str, ndfl_payment: NdflPayment, now: datetime) -> ChangeBundle:
         if self.current_status != ApplicationStatus.UNDER_REVIEW:
             raise ValueError("Отклонить можно только заявление в статусе UNDER_REVIEW.")
+        self._require_assigned_officer(officer_id)
         prev = self.current_status
-        self.officer_id = officer_id
         self.current_status = ApplicationStatus.REJECTED
         self.decision_comment = reason.strip()
         self.updated_at = now
@@ -619,4 +655,6 @@ class PatentApplication:
             application=self,
             updated_payment=ndfl_payment,
             history_record=history,
+            expected_status=prev,
+            expected_officer_id=officer_id,
         )

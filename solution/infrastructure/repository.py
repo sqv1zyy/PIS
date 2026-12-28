@@ -157,6 +157,19 @@ class PatentRepository:
                 self._connections.append(conn)
         return conn
 
+    def close_current_thread_connection(self) -> None:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            return
+        try:
+            conn.close()
+        except Exception:
+            pass
+        self._local.conn = None
+        with self._conn_lock:
+            if conn in self._connections:
+                self._connections.remove(conn)
+
     def close(self) -> None:
         with self._conn_lock:
             for conn in self._connections:
@@ -183,14 +196,25 @@ class PatentRepository:
         conn = self.get_connection()
         rule_rows = conn.execute("SELECT rule_key, rule_value FROM config_rules").fetchall()
         rules = {r["rule_key"]: r["rule_value"] for r in rule_rows}
+        required_keys = (
+            "submission_deadline_days",
+            "pickup_deadline_days",
+            "ndfl_monthly_rate",
+            "max_paid_months",
+        )
+        missing = [k for k in required_keys if k not in rules]
+        if missing:
+            raise RuntimeError("Отсутствуют обязательные правила в БД: " + ", ".join(missing))
         country_rows = conn.execute("SELECT country_name FROM config_eligible_citizenships").fetchall()
         countries = frozenset(r["country_name"] for r in country_rows)
         doc_rows = conn.execute("SELECT doc_type FROM config_required_documents ORDER BY sort_order").fetchall()
         doc_types = frozenset(DocumentType(r["doc_type"]) for r in doc_rows)
         return PatentRulesConfig(
             eligible_citizenships=countries,
-            submission_deadline_days=int(rules.get("submission_deadline_days", "30")),
-            pickup_deadline_days=int(rules.get("pickup_deadline_days", "45")),
+            submission_deadline_days=int(rules["submission_deadline_days"]),
+            pickup_deadline_days=int(rules["pickup_deadline_days"]),
+            ndfl_monthly_rate=float(rules["ndfl_monthly_rate"]),
+            max_paid_months=int(rules["max_paid_months"]),
             required_doc_types=doc_types,
         )
 
@@ -422,6 +446,34 @@ class PatentRepository:
             ).fetchone()
         return self._row_to_payment(row, include_content=include_receipt_content) if row else None
 
+    def find_payment_by_receipt_number(self, receipt_number: str) -> Optional[NdflPayment]:
+        cleaned = receipt_number.strip()
+        if not cleaned:
+            return None
+        row = self.get_connection().execute(
+            """
+            SELECT id, applicant_id, amount, paid_months_count, external_tx_id,
+                   receipt_number, receipt_file_url, payment_status, payment_date, active_application_id
+            FROM ndfl_payments WHERE receipt_number = ?
+            """,
+            (cleaned,),
+        ).fetchone()
+        return self._row_to_payment(row) if row else None
+
+    def find_payment_by_external_tx_id(self, external_tx_id: str) -> Optional[NdflPayment]:
+        cleaned = external_tx_id.strip()
+        if not cleaned:
+            return None
+        row = self.get_connection().execute(
+            """
+            SELECT id, applicant_id, amount, paid_months_count, external_tx_id,
+                   receipt_number, receipt_file_url, payment_status, payment_date, active_application_id
+            FROM ndfl_payments WHERE external_tx_id = ?
+            """,
+            (cleaned,),
+        ).fetchone()
+        return self._row_to_payment(row) if row else None
+
     def find_usable_ndfl_payment(self, payment_id: int, applicant_id: int) -> Optional[NdflPayment]:
         payment = self.find_payment_by_id(payment_id)
         if payment and payment.is_available_for_application(applicant_id):
@@ -555,32 +607,43 @@ class PatentRepository:
                 )
                 app.id = cur.lastrowid
             else:
-                conn.execute(
-                    """
+                where_parts = ["id = ?"]
+                params: list = [
+                    app.officer_id,
+                    app.division_id,
+                    app.division_type,
+                    app.division_address,
+                    app.entry_date.isoformat(),
+                    app.stay_address,
+                    app.passport_series,
+                    app.passport_number,
+                    app.submission_deadline.isoformat(),
+                    app.current_status.value,
+                    int(app.is_overdue),
+                    app.decision_comment,
+                    app.updated_at.isoformat(),
+                    app.id,
+                ]
+                if bundle.expected_status is not None:
+                    where_parts.append("current_status = ?")
+                    params.append(bundle.expected_status.value)
+                if bundle.expected_officer_id is not None:
+                    where_parts.append("officer_id = ?")
+                    params.append(bundle.expected_officer_id)
+                where_sql = " AND ".join(where_parts)
+                cur = conn.execute(
+                    f"""
                     UPDATE patent_applications
                     SET officer_id = ?, division_id = ?, division_type = ?, division_address = ?,
                         entry_date = ?, stay_address = ?, passport_series = ?, passport_number = ?,
                         submission_deadline = ?, current_status = ?, is_overdue = ?,
                         decision_comment = ?, updated_at = ?
-                    WHERE id = ?
+                    WHERE {where_sql}
                     """,
-                    (
-                        app.officer_id,
-                        app.division_id,
-                        app.division_type,
-                        app.division_address,
-                        app.entry_date.isoformat(),
-                        app.stay_address,
-                        app.passport_series,
-                        app.passport_number,
-                        app.submission_deadline.isoformat(),
-                        app.current_status.value,
-                        int(app.is_overdue),
-                        app.decision_comment,
-                        app.updated_at.isoformat(),
-                        app.id,
-                    ),
+                    tuple(params),
                 )
+                if cur.rowcount != 1:
+                    raise ValueError("Конфликт обновления: статус или назначение заявления уже изменились.")
 
             if bundle.updated_payment is not None:
                 payment = bundle.updated_payment
@@ -903,12 +966,17 @@ class PatentRepository:
 
     @staticmethod
     def _row_to_division(r: sqlite3.Row) -> Division:
+        keys = set(r.keys())
         return Division(
             id=r["id"],
             division_type=r["division_type"],
             name=r["name"],
             address=r["address"],
             serviced_territory=r["serviced_territory"],
+            serviced_cities=r["serviced_cities"] if "serviced_cities" in keys else "",
+            serviced_districts=r["serviced_districts"] if "serviced_districts" in keys else "",
+            patent_series=r["patent_series"] if "patent_series" in keys else "72",
+            patent_territory=r["patent_territory"] if "patent_territory" in keys else "",
         )
 
     @staticmethod

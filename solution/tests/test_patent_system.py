@@ -86,10 +86,10 @@ class PatentSystemWorkflowTests(unittest.TestCase):
         self.assertTrue(res.is_success, res.error_message)
         return res.session_token
 
-    def _pay_ndfl(self, app_token: str, amount: float = 7500.0) -> int:
+    def _pay_ndfl(self, app_token: str, paid_months_count: int = 1) -> int:
         init_res = self.ctx.application_form.initiate_ndfl_payment(
             app_token,
-            InitiateNdflPaymentCommand(amount=amount, paid_months_count=1),
+            InitiateNdflPaymentCommand(paid_months_count=paid_months_count, amount=1.0),
         )
         self.assertTrue(init_res.is_success, init_res.error_message)
         self.assertTrue(self.ctx.gateway.complete_session(init_res.external_tx_id, approved=True))
@@ -98,7 +98,10 @@ class PatentSystemWorkflowTests(unittest.TestCase):
         self.assertEqual(conf_res.payment_status, PaymentStatus.CONFIRMED.value)
         stored = self.ctx.repo.find_payment_by_id(init_res.payment_id, include_receipt_content=True)
         self.assertIsNotNone(stored)
+        self.assertEqual(stored.amount, 6500.0 * paid_months_count)
         self.assertTrue(len(stored.receipt_content) > 0)
+        self.assertIsNotNone(self.ctx.repo.find_payment_by_receipt_number(stored.receipt_number))
+        self.assertIsNotNone(self.ctx.repo.find_payment_by_external_tx_id(stored.external_tx_id))
         return init_res.payment_id
 
     def test_full_cycle_with_revision_pickup_and_typo(self) -> None:
@@ -108,6 +111,11 @@ class PatentSystemWorkflowTests(unittest.TestCase):
         other_off_token = self._login_officer("+79001110002")
 
         payment_id = self._pay_ndfl(app_token)
+
+        div1 = self.ctx.repo.find_division_by_id(1)
+        self.assertIsNotNone(div1)
+        self.assertFalse(div1.serves_address("Москва, Центральный район"))
+        self.assertTrue(div1.serves_address("г. Тюмень, Центральный район, ул. Ленина, д. 1"))
 
         bad_div = self.ctx.application_form.submit_application(
             app_token,
@@ -142,7 +150,14 @@ class PatentSystemWorkflowTests(unittest.TestCase):
         self.assertEqual(len(self.ctx.officer_controller.list_pending_applications(off_token)), 1)
         self.assertEqual(len(self.ctx.officer_controller.list_pending_applications(other_off_token)), 0)
 
+        reconfirm = self.ctx.application_form.confirm_ndfl_payment(app_token, payment_id)
+        self.assertTrue(reconfirm.is_success)
+        bound_payment = self.ctx.repo.find_payment_by_id(payment_id)
+        self.assertEqual(bound_payment.active_application_id, app_id)
+
         self.assertTrue(self.ctx.officer_controller.start_review(off_token, app_id).is_success)
+        self.assertFalse(self.ctx.officer_controller.approve_application(other_off_token, app_id).is_success)
+        self.assertFalse(self.ctx.officer_controller.reject_application(other_off_token, app_id, "Чужая заявка").is_success)
         docs = self.ctx.repo.get_documents_by_app_id(app_id)
         ver_res = self.ctx.officer_controller.set_document_verification(off_token, docs[0].id, True)
         self.assertTrue(ver_res.is_success)
@@ -278,9 +293,45 @@ class PatentSystemWorkflowTests(unittest.TestCase):
         t4 = self._register_applicant(phone="+79995556604", is_resettlement_family=True)
         for token in (t1, t2, t3, t4):
             res = self.ctx.application_form.initiate_ndfl_payment(
-                token, InitiateNdflPaymentCommand(amount=7500.0, paid_months_count=1)
+                token, InitiateNdflPaymentCommand(paid_months_count=1)
             )
             self.assertFalse(res.is_success)
+
+    def test_optimistic_status_lock_and_strict_bool(self) -> None:
+        from solution.web.server import _require_bool
+        with self.assertRaises(ValueError):
+            _require_bool({"is_approved": "false"}, "is_approved")
+        with self.assertRaises(ValueError):
+            _require_bool({}, "is_approved")
+        self.assertFalse(_require_bool({"is_approved": False}, "is_approved"))
+        self.assertTrue(_require_bool({"is_approved": True}, "is_approved"))
+
+        app_token = self._register_applicant(phone="+79994443322")
+        off_token = self._login_officer("+79001110001")
+        entry_dt = date.today() - timedelta(days=10)
+        payment_id = self._pay_ndfl(app_token)
+        sub = self.ctx.application_form.submit_application(
+            app_token,
+            SubmitApplicationCommand(
+                payment_id=payment_id,
+                division_id=1,
+                entry_date=entry_dt,
+                stay_address="г. Тюмень, ул. Республики, д. 1",
+                passport_series="FA",
+                passport_number="1234567",
+                documents=_make_full_documents(),
+            ),
+        )
+        self.assertTrue(sub.is_success)
+        app_id = sub.application_id
+        self.assertTrue(self.ctx.officer_controller.start_review(off_token, app_id).is_success)
+
+        officer = self.ctx.repo.find_user_by_phone("+79001110001")
+        stale_app = self.ctx.repo.get_by_id(app_id)
+        self.assertTrue(self.ctx.officer_controller.reject_application(off_token, app_id, "Отказ").is_success)
+        stale_bundle = stale_app.request_revision(officer.id, "Устаревшее", datetime.now(timezone.utc))
+        save_res = self.ctx.repo.save_bundle(stale_bundle)
+        self.assertFalse(save_res.is_success)
 
 
 if __name__ == "__main__":

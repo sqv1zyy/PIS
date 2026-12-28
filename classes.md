@@ -247,6 +247,7 @@ classDiagram
         +listPendingApplications(sessionToken) ApplicationSummaryView[]
         +getApplicationCard(sessionToken, appId) ApplicationCardView
         +startReview(sessionToken, appId) ReviewResult
+        +setDocumentVerification(sessionToken, docId, isVerified) ReviewResult
         +requestRevision(sessionToken, appId, instructions) ReviewResult
         +approveApplication(sessionToken, appId) DecisionResult
         +rejectApplication(sessionToken, appId, reason) DecisionResult
@@ -278,6 +279,7 @@ classDiagram
         +getPendingQueue(officerId) ApplicationSummaryView[]
         +getApplicationDetails(officerId, appId) ApplicationCardView
         +startReview(officerId, appId) ReviewResult
+        +setDocumentVerification(officerId, docId, isVerified) ReviewResult
         +requestRevision(officerId, appId, instructions) ReviewResult
         +approve(officerId, appId) DecisionResult
         +reject(officerId, appId, reason) DecisionResult
@@ -324,6 +326,8 @@ classDiagram
         +getById(id) PatentApplication
         +getApplicationsByApplicantId(applicantId) PatentApplication[]
         +getDocumentsByAppId(appId) ApplicationDocument[]
+        +getDocumentById(docId) ApplicationDocument
+        +updateDocumentVerification(doc) bool
         +getHistoryByAppId(appId) StatusHistory[]
         +getRevisionRequestsByAppId(appId) RevisionRequest[]
         +findOpenRevisionRequestByAppId(appId) RevisionRequest
@@ -441,6 +445,7 @@ classDiagram
 
     class GatewayReceiptResult {
         +bool isPaid
+        +PaymentStatus status
         +string receiptNumber
         +string receiptFileUrl
         +datetime paidAt
@@ -649,7 +654,7 @@ classDiagram
    - метод `payment.attachExternalTx(sessionInfo.externalTxId)` связывает внешний идентификатор операции `externalTxId` с сохранённым `payment.id`, и `PatentRepository.saveNdflPayment(payment)` фиксирует эту связку в БД. Сервис возвращает `PaymentInitiationResult` со ссылкой `paymentUrl` и `payment.id`.
 5. Заявитель переходит по `paymentUrl` на страницу банка и вносит авансовый платёж. Банк проводит операцию и формирует банковский документ об оплате.
 6. После возврата из банка (или по нажатию «Проверить оплату») `PatentApplicationForm` вызывает `PatentController.confirmNdflPayment(sessionToken, paymentId)` → `PatentApplicationService.confirmNdflPayment(applicantId, paymentId)`.
-7. `PatentApplicationService` загружает платёж через `PatentRepository.findPaymentById(paymentId)` (проверяя `payment.applicantId == applicantId`), запрашивает у шлюза результат оплаты `PaymentGatewayClient.fetchReceipt(payment.externalTxId)` и получает `GatewayReceiptResult` (`isPaid`, `receiptNumber`, `receiptFileUrl`, `paidAt`). При `isPaid == true` вызывается `payment.markConfirmed(receiptNumber, receiptFileUrl, paidAt)` (статус переходит в `CONFIRMED`, `activeApplicationId = null`), а при отказе банка — `payment.markFailed()`, и `PatentRepository.saveNdflPayment(payment)` фиксирует платёж. В результате заявитель получает подтверждённый `paymentId` и банковскую квитанцию (`receiptNumber`, `receiptFileUrl`), которые затем использует при подаче заявления по п. 6.2 (доступные платежи и квитанции можно также запросить через `PatentController.getApplicantPayments`).
+7. `PatentApplicationService` загружает платёж через `PatentRepository.findPaymentById(paymentId)` (проверяя `payment.applicantId == applicantId`), запрашивает у шлюза результат оплаты `PaymentGatewayClient.fetchReceipt(payment.externalTxId)` и получает `GatewayReceiptResult` (`isPaid`, `status`, `receiptNumber`, `receiptFileUrl`, `paidAt`). При `status == CONFIRMED` (`isPaid == true`) вызывается `payment.markConfirmed(receiptNumber, receiptFileUrl, paidAt)` (статус переходит в `CONFIRMED`, существующая привязка `activeApplicationId` не сбрасывается), при `status == FAILED` — `payment.markFailed()`, а при `status == PENDING` платёж остаётся в ожидании оплаты без вызова `markFailed()`, после чего при изменении статуса `PatentRepository.saveNdflPayment(payment)` фиксирует платёж. В результате заявитель получает подтверждённый `paymentId` и банковскую квитанцию (`receiptNumber`, `receiptFileUrl`), которые затем использует при подаче заявления по п. 6.2 (доступные платежи и квитанции можно также запросить через `PatentController.getApplicantPayments`).
 
 ### 3.2. Подача заявления (`lab04`), очередь подразделения и назначение инспектора
 1. Контракт `PatentController.submitApplication(sessionToken, command)` и внутренняя цепочка в `PatentApplicationService.submit(applicantId, command)` полностью сохраняют последовательность из [lab04](class_sequence.md). Перед подачей заявления форма запрашивает доступные подразделения по месту пребывания заявителя (`PatentController.listDivisionsByStayAddress(sessionToken, stayAddress)` → `PatentRepository.findDivisionsByTerritory(stayAddress)`), чтобы заявитель выбрал подразделение МВД или ПВС МВД, обслуживающее его адрес пребывания по п. 6.2. В команде `SubmitApplicationCommand` клиент передаёт только `divisionId` выбранного подразделения; `PatentApplicationService.submit` загружает `Division` через `PatentRepository.findDivisionById(command.divisionId)`, проверяет его существование и обслуживание указанного места пребывания (`division.servesAddress(command.stayAddress)`), вычисляет `deadlineInfo = PatentRulesPolicy.calculateDeadline(command.entryDate, currentDate)` (сравнивая предельный срок с датой подачи `currentDate`, сохраняемой в `submittedAt`), после чего передаёт найденный объект `division` в статическую фабрику `PatentApplication.createSubmitted(...)` (исключая рассинхронизацию или подмену реквизитов со стороны клиента).
@@ -657,7 +662,7 @@ classDiagram
    - фабрика извлекает из переданного `division` идентификатор `division.id`, тип `division.divisionType` и адрес `division.address`, заполняя ими поля `divisionId`, `divisionType` и `divisionAddress` создаваемого `PatentApplication`, устанавливает статус `SUBMITTED`, а поле `officerId` оставляет пустым (`null` — кратность `0..1` со стороны проверяющего), отражая нахождение заявки в общей очереди подразделения `division.id`;
    - полученный ранее из `PatentRepository.findUsableNdflPayment(...)` объект `NdflPayment` сервис связывает с заявлением внутри открытой транзакции (`PatentRepository.beginTransaction()`): сначала `PatentApplicationService` вызывает `saveResult = PatentRepository.saveBundle(bundle)` (сохраняя заявку, документы и первую запись `StatusHistory` с `bundle.updatedPayment = null` и получая присвоенный БД `saveResult.applicationId`), затем обновляет доменный объект `ndflPayment.bindToApplication(saveResult.applicationId)` и выполняет в БД атомарную условную привязку `PatentRepository.tryBindPaymentToApplication(ndflPayment.id, saveResult.applicationId)`, которая обновляет строку платежа **только при `activeApplicationId IS NULL` (и `paymentStatus == CONFIRMED`)**. Если две одновременные подачи прошли предварительную проверку `findUsableNdflPayment` до транзакции, вторая транзакция при конфликте (когда `activeApplicationId` уже занят первой) получает `false` от `tryBindPaymentToApplication`, вызывает `PatentRepository.rollback()` — **сохранение второго заявления полностью откатывается**, а сервис возвращает ошибку занятости платежа; при `true` выполняется `PatentRepository.commit()`.
 3. Инспектор запрашивает очередь через `OfficerController.listPendingApplications(sessionToken)` **без передачи `division` в параметрах**. `PatentOfficerService.getPendingQueue(officerId)` загружает запись сотрудника (`findOfficerById(officerId)`), считывает закреплённый за ним `officer.divisionId` и запрашивает только заявки этого подразделения (`PatentRepository.getPendingQueueByDivision(officer.divisionId)`).
-4. Когда инспектор открывает заявку и запускает проверку (`OfficerController.startReview(sessionToken, appId)`), `PatentApplication.startReview(officerId)` заполняет `officerId` и переводит заявку из `SUBMITTED` в `UNDER_REVIEW`.
+4. Когда инспектор открывает заявку и запускает проверку (`OfficerController.startReview(sessionToken, appId)`), `PatentApplication.startReview(officerId)` заполняет `officerId` и переводит заявку из `SUBMITTED` в `UNDER_REVIEW`. Результат проверки отдельного документа инспектор передаёт через `OfficerController.setDocumentVerification(sessionToken, docId, isVerified)` → `PatentOfficerService.setDocumentVerification(officerId, docId, isVerified)`: сервис загружает документ `PatentRepository.getDocumentById(docId)`, проверяет принадлежность заявления подразделению инспектора, вызывает `ApplicationDocument.markVerified(isVerified)` и сохраняет отметку через `PatentRepository.updateDocumentVerification(doc)`.
 
 ### 3.3. Повторное использование платежа НДФЛ после отказа и защита от дублей (целостность связей)
 - На диаграмме связь `NdflPayment "1" -- "0..*" PatentApplication : funds` разрешает одному платежу фигурировать в истории нескольких заявлений, при этом каждое заявление всегда сохраняет обязательную ссылку `ndflPaymentId`.

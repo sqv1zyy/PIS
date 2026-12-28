@@ -24,11 +24,15 @@ from solution.domain.entities import (
     TypoCorrectionRequest,
     User,
 )
-from solution.domain.enums import ApplicationStatus, DocumentType, Role, TypoRequestStatus
+from solution.domain.enums import ApplicationStatus, DocumentType, PaymentStatus, Role, TypoRequestStatus
 from solution.domain.policy import ApplicationValidator, PatentRulesPolicy
 from solution.infrastructure.repository import PatentRepository, PaymentGatewayClient
 
 DEMO_SMS_CODE = "123456"
+
+
+class AuthenticationError(PermissionError):
+    pass
 
 
 @dataclass
@@ -398,9 +402,10 @@ class PatentApplicationService:
                 error_message="; ".join(validation.field_errors),
                 error_code="VALIDATION",
             )
+        calculated_amount = policy.calculate_ndfl_amount(command.paid_months_count)
         payment = NdflPayment.create_pending(
             applicant_id=applicant_id,
-            amount=command.amount,
+            amount=calculated_amount,
             paid_months_count=command.paid_months_count,
         )
         saved = self.repo.save_ndfl_payment(payment)
@@ -410,7 +415,7 @@ class PatentApplicationService:
                 error_message="Не удалось создать запись платежа.",
                 error_code="INTERNAL",
             )
-        session_info = self.gateway.create_payment_session(saved.id, command.amount, applicant_id)
+        session_info = self.gateway.create_payment_session(saved.id, calculated_amount, applicant_id)
         saved.attach_external_tx(session_info.external_tx_id)
         self.repo.save_ndfl_payment(saved)
         return PaymentInitiationResult(
@@ -427,6 +432,14 @@ class PatentApplicationService:
                 is_success=False,
                 error_message="Платеж не найден.",
                 error_code="NOT_FOUND",
+            )
+        if payment.payment_status == PaymentStatus.CONFIRMED:
+            return PaymentRegistrationResult(
+                is_success=True,
+                payment_id=payment.id,
+                payment_status=payment.payment_status.value,
+                receipt_number=payment.receipt_number,
+                receipt_file_url=payment.receipt_file_url,
             )
         if not payment.external_tx_id:
             return PaymentRegistrationResult(
@@ -751,7 +764,7 @@ class PatentOfficerService:
             return ReviewResult(is_success=False, message=str(exc), error_code="CONFLICT")
         save_result = self.repo.save_bundle(bundle)
         if not save_result.is_success:
-            return ReviewResult(is_success=False, message=save_result.error_message, error_code="INTERNAL")
+            return ReviewResult(is_success=False, message=save_result.error_message, error_code="CONFLICT")
         return ReviewResult(
             is_success=True,
             new_status=app.current_status.value,
@@ -766,6 +779,9 @@ class PatentOfficerService:
         applicant = self.repo.find_applicant_by_id(app.applicant_id)
         if applicant is None:
             return DecisionResult(is_success=False, message="Профиль заявителя не найден.", error_code="NOT_FOUND")
+        division = self.repo.find_division_by_id(app.division_id)
+        if division is None:
+            return DecisionResult(is_success=False, message="Подразделение не найдено.", error_code="NOT_FOUND")
 
         config = self.repo.get_rules_config()
         policy = PatentRulesPolicy(config)
@@ -776,13 +792,13 @@ class PatentOfficerService:
             application_id=app.id if app.id is not None else 0,
             applicant_id=applicant.id if applicant.id is not None else 0,
             issued_officer_id=officer_id,
-            series="72",
+            series=division.patent_series,
             number=f"{1000000 + (app.id or 0):07d}",
             full_name=applicant.full_name,
             birth_date=applicant.birth_date,
             citizenship=applicant.citizenship,
             passport_data=f"{app.passport_series} {app.passport_number}",
-            territory="Тюменская область",
+            territory=division.patent_territory,
             issue_date=issue_date,
             pickup_deadline=pickup_deadline,
         )
@@ -792,7 +808,7 @@ class PatentOfficerService:
             return DecisionResult(is_success=False, message=str(exc), error_code="CONFLICT")
         save_result = self.repo.save_bundle(bundle)
         if not save_result.is_success:
-            return DecisionResult(is_success=False, message=save_result.error_message, error_code="INTERNAL")
+            return DecisionResult(is_success=False, message=save_result.error_message, error_code="CONFLICT")
         return DecisionResult(
             is_success=True,
             patent_id=save_result.patent_id,
@@ -816,7 +832,7 @@ class PatentOfficerService:
             return DecisionResult(is_success=False, message=str(exc), error_code="CONFLICT")
         save_result = self.repo.save_bundle(bundle)
         if not save_result.is_success:
-            return DecisionResult(is_success=False, message=save_result.error_message, error_code="INTERNAL")
+            return DecisionResult(is_success=False, message=save_result.error_message, error_code="CONFLICT")
         return DecisionResult(
             is_success=True,
             status=app.current_status.value,

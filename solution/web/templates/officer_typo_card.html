@@ -1,0 +1,15 @@
+<div class="card" style="box-shadow:none;">
+  <h3>Обращение #{{TYPO_ID}} (патент #{{PATENT_ID}}) <span class="badge badge-new">NEW</span></h3>
+  <p>Поле: <strong>{{FIELD_NAME}}</strong> | Было: <code>{{CURRENT_VALUE}}</code> | Станет: <code>{{EXPECTED_VALUE}}</code></p>
+  <p class="muted">{{DESCRIPTION}}</p>
+  <form method="post" action="/officer/typos/{{TYPO_ID}}/resolve">
+    <div class="field">
+      <label for="comment_{{TYPO_ID}}">Ответ инспектора</label>
+      <input id="comment_{{TYPO_ID}}" name="comment" type="text" placeholder="Комментарий к решению">
+    </div>
+    <div class="actions">
+      <button class="btn btn-success btn-sm" name="decision" value="approve" type="submit">Подтвердить и исправить</button>
+      <button class="btn btn-danger btn-sm" name="decision" value="reject" type="submit">Отклонить</button>
+    </div>
+  </form>
+</div>
