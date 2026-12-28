@@ -1,8 +1,16 @@
 import { apiRequest, escapeHtml, extractApiError, readFileAsBase64 } from "./apiClient.js";
+import {
+  formatDateRu,
+  formatDateTimeRu,
+  translateDocType,
+  translateStatus,
+  translateTypoField,
+} from "./labels.js";
 
-function statusBadge(status) {
+function statusBadge(status, kind = "application") {
   const safe = escapeHtml(status);
-  return `<span class="badge badge-${safe.toLowerCase()}">${safe}</span>`;
+  const label = escapeHtml(translateStatus(status, kind));
+  return `<span class="badge badge-${safe.toLowerCase()}">${label}</span>`;
 }
 
 export async function renderApplicantDashboard(root, user, form, onNavigate) {
@@ -28,8 +36,8 @@ export async function renderApplicantDashboard(root, user, form, onNavigate) {
   const usablePayments = payments.filter((p) => p.payment_status === "CONFIRMED" && !p.active_application_id);
   const accessBanner = access.is_applicable
     ? `<div class="alert alert-success">
-         Услуга оформления патента применима. Крайний срок подачи (${escapeHtml(access.submission_deadline_days)} дн. от въезда ${escapeHtml(access.entry_date)}):
-         <strong>${escapeHtml(access.due_date)}</strong>
+         Услуга оформления патента применима. Крайний срок подачи (${escapeHtml(access.submission_deadline_days)} дн. от въезда ${escapeHtml(formatDateRu(access.entry_date))}):
+         <strong>${escapeHtml(formatDateRu(access.due_date))}</strong>
          ${access.is_overdue ? '<span class="badge badge-overdue">Просрочка подачи (будет зафиксирована)</span>' : ""}
        </div>`
     : `<div class="alert alert-error">${escapeHtml(access.refusal_reason)}</div>`;
@@ -41,7 +49,7 @@ export async function renderApplicantDashboard(root, user, form, onNavigate) {
           <tr>
             <td>#${p.id}</td>
             <td>${escapeHtml(p.amount)} ₽ (${escapeHtml(p.paid_months_count)} мес.)</td>
-            <td>${statusBadge(p.payment_status)}</td>
+            <td>${statusBadge(p.payment_status, "payment")}</td>
             <td>${escapeHtml(p.receipt_number || "—")}</td>
             <td>${p.active_application_id ? `Заявление #${p.active_application_id}` : "Свободен"}</td>
             <td>
@@ -63,14 +71,14 @@ export async function renderApplicantDashboard(root, user, form, onNavigate) {
           const docs = (item.documents || [])
             .map(
               (d) =>
-                `<li><a href="${escapeHtml(d.file_url)}" target="_blank">${escapeHtml(d.doc_type)}: ${escapeHtml(d.file_name)}</a>
+                `<li><a href="${escapeHtml(d.file_url)}" target="_blank">${escapeHtml(translateDocType(d.doc_type))}: ${escapeHtml(d.file_name)}</a>
                  ${d.is_verified ? '<span class="badge badge-verified">Проверен</span>' : ""}</li>`
             )
             .join("");
           const hist = (item.history || [])
             .map(
               (h) =>
-                `<li><div class="timeline-date">${escapeHtml(h.changed_at)}</div><strong>${escapeHtml(h.new_status)}</strong> — ${escapeHtml(h.comment)}</li>`
+                `<li><div class="timeline-date">${escapeHtml(formatDateTimeRu(h.changed_at))}</div><strong>${escapeHtml(translateStatus(h.new_status))}</strong> — ${escapeHtml(h.comment)}</li>`
             )
             .join("");
 
@@ -81,7 +89,7 @@ export async function renderApplicantDashboard(root, user, form, onNavigate) {
                 <div class="kv-box"><div class="kv-label">Подразделение</div><div class="kv-value">${escapeHtml(a.division_type)} — ${escapeHtml(a.division_address)}</div></div>
                 <div class="kv-box"><div class="kv-label">Адрес пребывания</div><div class="kv-value">${escapeHtml(a.stay_address)}</div></div>
                 <div class="kv-box"><div class="kv-label">Паспорт</div><div class="kv-value">${escapeHtml(a.passport_series)} ${escapeHtml(a.passport_number)}</div></div>
-                <div class="kv-box"><div class="kv-label">Срок подачи</div><div class="kv-value">${escapeHtml(a.submission_deadline)}</div></div>
+                <div class="kv-box"><div class="kv-label">Срок подачи</div><div class="kv-value">${escapeHtml(formatDateRu(a.submission_deadline))}</div></div>
               </div>
               ${a.decision_comment ? `<p class="alert alert-info">Комментарий инспектора: ${escapeHtml(a.decision_comment)}</p>` : ""}
               ${
@@ -110,7 +118,7 @@ export async function renderApplicantDashboard(root, user, form, onNavigate) {
           const typos = (details.typo_requests || [])
             .map(
               (t) =>
-                `<li>${escapeHtml(t.field_name)}: «${escapeHtml(t.current_value)}» → «${escapeHtml(t.expected_value)}» ${statusBadge(t.status)} ${t.officer_response ? `(${escapeHtml(t.officer_response)})` : ""}</li>`
+                `<li>${escapeHtml(translateTypoField(t.field_name))}: «${escapeHtml(t.current_value)}» → «${escapeHtml(t.expected_value)}» ${statusBadge(t.status, "typo")} ${t.officer_response ? `(${escapeHtml(t.officer_response)})` : ""}</li>`
             )
             .join("");
 
@@ -119,12 +127,12 @@ export async function renderApplicantDashboard(root, user, form, onNavigate) {
               <h3>Патент ${escapeHtml(p.series)} ${escapeHtml(p.number)}</h3>
               <div class="kv-grid">
                 <div class="kv-box"><div class="kv-label">ФИО</div><div class="kv-value">${escapeHtml(p.full_name)}</div></div>
-                <div class="kv-box"><div class="kv-label">Дата рождения</div><div class="kv-value">${escapeHtml(p.birth_date)}</div></div>
+                <div class="kv-box"><div class="kv-label">Дата рождения</div><div class="kv-value">${escapeHtml(formatDateRu(p.birth_date))}</div></div>
                 <div class="kv-box"><div class="kv-label">Гражданство</div><div class="kv-value">${escapeHtml(p.citizenship)}</div></div>
                 <div class="kv-box"><div class="kv-label">Паспорт</div><div class="kv-value">${escapeHtml(p.passport_data)}</div></div>
                 <div class="kv-box"><div class="kv-label">Территория действия</div><div class="kv-value">${escapeHtml(p.territory)}</div></div>
-                <div class="kv-box"><div class="kv-label">Срок явки (${escapeHtml(access.pickup_deadline_days)} дн.)</div><div class="kv-value">${escapeHtml(p.pickup_deadline)}</div></div>
-                <div class="kv-box"><div class="kv-label">Выдача</div><div class="kv-value">${p.picked_up_at ? `Выдан ${escapeHtml(p.picked_up_at)}` : "Ожидает получения"}</div></div>
+                <div class="kv-box"><div class="kv-label">Срок явки (${escapeHtml(access.pickup_deadline_days)} дн.)</div><div class="kv-value">${escapeHtml(formatDateRu(p.pickup_deadline))}</div></div>
+                <div class="kv-box"><div class="kv-label">Выдача</div><div class="kv-value">${p.picked_up_at ? `Выдан ${escapeHtml(formatDateTimeRu(p.picked_up_at))}` : "Ожидает получения"}</div></div>
               </div>
               ${typos ? `<h4>Обращения об опечатках</h4><ul>${typos}</ul>` : ""}
               <form class="js-typo-form" data-patentid="${p.id}">
@@ -164,7 +172,6 @@ export async function renderApplicantDashboard(root, user, form, onNavigate) {
       <div class="doc-row">
         <div>
           <strong>${escapeHtml(d.label)}</strong>
-          <div class="muted">${escapeHtml(d.doc_type)}</div>
         </div>
         <div class="field">
           <input type="file" class="js-app-doc" data-doctype="${escapeHtml(d.doc_type)}" required>

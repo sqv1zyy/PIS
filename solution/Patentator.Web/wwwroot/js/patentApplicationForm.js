@@ -1,4 +1,5 @@
 import { apiRequest, escapeHtml, extractApiError } from "./apiClient.js";
+import { formatDateRu, translateStatus } from "./labels.js";
 
 /**
  * Экранный компонент формы заявления (PatentApplicationForm из classes.md и class_sequence.md).
@@ -45,7 +46,7 @@ export class PatentApplicationForm {
     });
     if (res.ok) {
       const overdueNote = res.data.is_overdue ? " (зафиксировано нарушение срока подачи)" : "";
-      this.showSubmissionResult(`Заявление #${res.data.application_id} подано. Срок: ${res.data.due_date}${overdueNote}.`);
+      this.showSubmissionResult(`Заявление #${res.data.application_id} подано. Срок: ${formatDateRu(res.data.due_date)}${overdueNote}.`);
     } else {
       this.showValidationErrors(extractApiError(res, "Не удалось подать заявление."));
     }
@@ -59,7 +60,7 @@ export class PatentApplicationForm {
       body: command,
     });
     if (res.ok) {
-      this.showSubmissionResult(`Доработка по заявлению #${appId} отправлена. Новый статус: ${res.data.status}.`);
+      this.showSubmissionResult(`Доработка по заявлению #${appId} отправлена. Новый статус: ${translateStatus(res.data.status)}.`);
     } else {
       this.showValidationErrors(extractApiError(res, "Не удалось отправить доработку."));
     }

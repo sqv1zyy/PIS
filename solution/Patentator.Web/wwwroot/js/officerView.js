@@ -1,4 +1,11 @@
 import { apiRequest, escapeHtml, extractApiError } from "./apiClient.js";
+import {
+  formatDateRu,
+  formatDateTimeRu,
+  translateDocType,
+  translateStatus,
+  translateTypoField,
+} from "./labels.js";
 
 let selectedAppId = null;
 
@@ -28,8 +35,8 @@ export async function renderOfficerDashboard(root, user, form) {
             <td>#${q.application_id}</td>
             <td>${escapeHtml(q.applicant_full_name)}</td>
             <td>${escapeHtml(q.citizenship)}</td>
-            <td>${escapeHtml(q.submission_deadline)} ${q.is_overdue ? '<span class="badge badge-overdue">Просрочка</span>' : ""}</td>
-            <td><span class="badge badge-${escapeHtml(q.status).toLowerCase()}">${escapeHtml(q.status)}</span></td>
+            <td>${escapeHtml(formatDateRu(q.submission_deadline))} ${q.is_overdue ? '<span class="badge badge-overdue">Просрочка</span>' : ""}</td>
+            <td><span class="badge badge-${escapeHtml(q.status).toLowerCase()}">${escapeHtml(translateStatus(q.status))}</span></td>
             <td><button class="btn btn-sm btn-primary js-open-app" data-id="${q.application_id}">Открыть карточку</button></td>
           </tr>`
         )
@@ -42,7 +49,7 @@ export async function renderOfficerDashboard(root, user, form) {
           (t) => `
           <div class="card">
             <h4>Обращение об опечатке #${t.id} (патент #${t.patent_id})</h4>
-            <p>Поле <code>${escapeHtml(t.field_name)}</code>: «${escapeHtml(t.current_value)}» → <strong>«${escapeHtml(t.expected_value)}»</strong></p>
+            <p>Поле «<strong>${escapeHtml(translateTypoField(t.field_name))}</strong>»: «${escapeHtml(t.current_value)}» → <strong>«${escapeHtml(t.expected_value)}»</strong></p>
             <p class="muted">${escapeHtml(t.typo_description)}</p>
             <div class="field">
               <label>Комментарий инспектора</label>
@@ -129,7 +136,7 @@ async function loadAndRenderCard(container, appId, form, reloadDashboard) {
       (d) => `
       <div class="doc-row">
         <div>
-          <a href="${escapeHtml(d.file_url)}" target="_blank">${escapeHtml(d.doc_type)}: ${escapeHtml(d.file_name)}</a>
+          <a href="${escapeHtml(d.file_url)}" target="_blank">${escapeHtml(translateDocType(d.doc_type))}: ${escapeHtml(d.file_name)}</a>
           <div>${d.is_verified ? '<span class="badge badge-verified">Проверен</span>' : '<span class="badge badge-pending">Не проверен</span>'}</div>
         </div>
         <div class="actions" style="margin-top:0">
@@ -157,9 +164,9 @@ async function loadAndRenderCard(container, appId, form, reloadDashboard) {
   } else if (a.current_status === "APPROVED" && c.patent) {
     const p = c.patent;
     actionsHtml = p.picked_up_at
-      ? `<p class="alert alert-success">Патент ${escapeHtml(p.series)} ${escapeHtml(p.number)} выдан ${escapeHtml(p.picked_up_at)}. Данные корректны: ${p.is_data_correct ? "да" : "нет"}.</p>`
+      ? `<p class="alert alert-success">Патент ${escapeHtml(p.series)} ${escapeHtml(p.number)} выдан ${escapeHtml(formatDateTimeRu(p.picked_up_at))}. Данные корректны: ${p.is_data_correct ? "да" : "нет"}.</p>`
       : `<div class="checks">
-           <strong>Очная выдача патента ${escapeHtml(p.series)} ${escapeHtml(p.number)} (срок до ${escapeHtml(p.pickup_deadline)})</strong>
+           <strong>Очная выдача патента ${escapeHtml(p.series)} ${escapeHtml(p.number)} (срок до ${escapeHtml(formatDateRu(p.pickup_deadline))})</strong>
            <label class="check-item"><input type="checkbox" id="pickup-verified"> Заявитель очно сверил персональные данные</label>
            <label class="check-item"><input type="checkbox" id="pickup-correct"> Персональные данные в патенте корректны</label>
          </div>
@@ -170,7 +177,7 @@ async function loadAndRenderCard(container, appId, form, reloadDashboard) {
 
   container.innerHTML = `
     <div class="card">
-      <h3>Карточка заявления #${a.id} <span class="badge badge-${escapeHtml(a.current_status).toLowerCase()}">${escapeHtml(a.current_status)}</span></h3>
+      <h3>Карточка заявления #${a.id} <span class="badge badge-${escapeHtml(a.current_status).toLowerCase()}">${escapeHtml(translateStatus(a.current_status))}</span></h3>
       <div class="kv-grid">
         <div class="kv-box"><div class="kv-label">Заявитель</div><div class="kv-value">${escapeHtml(c.applicant_profile.full_name)}</div></div>
         <div class="kv-box"><div class="kv-label">Гражданство</div><div class="kv-value">${escapeHtml(c.applicant_profile.citizenship)}</div></div>

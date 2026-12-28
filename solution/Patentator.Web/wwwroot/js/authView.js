@@ -1,4 +1,5 @@
 import { apiRequest, escapeHtml, extractApiError } from "./apiClient.js";
+import { translateStatus } from "./labels.js";
 
 export function renderLoginView(root, form, onAuthenticated) {
   root.innerHTML = `
@@ -165,7 +166,7 @@ export async function renderBankCheckoutView(root, form, externalTxId, onDone) {
         <div class="kv-grid">
           <div class="kv-box"><div class="kv-label">Операция</div><div class="kv-value">${escapeHtml(s.external_tx_id)}</div></div>
           <div class="kv-box"><div class="kv-label">Сумма к оплате</div><div class="kv-value">${escapeHtml(s.amount)} ₽</div></div>
-          <div class="kv-box"><div class="kv-label">Статус в банке</div><div class="kv-value">${escapeHtml(s.status)}</div></div>
+          <div class="kv-box"><div class="kv-label">Статус в банке</div><div class="kv-value">${escapeHtml(translateStatus(s.status, "payment"))}</div></div>
         </div>
         ${
           s.status === "PENDING"
@@ -173,7 +174,7 @@ export async function renderBankCheckoutView(root, form, externalTxId, onDone) {
                  <button class="btn btn-success" id="btn-bank-approve">Подтвердить оплату</button>
                  <button class="btn btn-danger" id="btn-bank-reject">Отклонить оплату</button>
                </div>`
-            : `<p class="muted">Сессия уже завершена (${escapeHtml(s.status)}).</p>`
+            : `<p class="muted">Сессия уже завершена (${escapeHtml(translateStatus(s.status, "payment"))}).</p>`
         }
         <div class="actions">
           <a class="btn btn-secondary" href="#/applicant">Вернуться в кабинет заявителя</a>
