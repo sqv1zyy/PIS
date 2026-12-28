@@ -217,12 +217,12 @@ def create_handler_class(ctx: PatentAppContext):
                     '<a href="/applicant">Кабинет</a>'
                     '<a href="/payments/new">Оплата НДФЛ</a>'
                     '<a href="/applications/new">Подать заявление</a>'
-                    '<form method="post" action="/logout"><button type="submit">Выйти</button></form>'
+                    + render_template("logout_button.html", {})
                 )
             if role == Role.OFFICER:
                 return (
                     '<a href="/officer">Очередь подразделения</a>'
-                    '<form method="post" action="/logout"><button type="submit">Выйти</button></form>'
+                    + render_template("logout_button.html", {})
                 )
             return '<a href="/login">Вход</a><a href="/register">Регистрация</a>'
 
@@ -256,8 +256,7 @@ def create_handler_class(ctx: PatentAppContext):
                     if p.payment_status == PaymentStatus.PENDING:
                         actions_cell = (
                             f'<a class="btn btn-secondary btn-sm" href="/bank/pay/{esc(p.external_tx_id)}">Оплатить в банке</a> '
-                            f'<form style="display:inline" method="post" action="/payments/{p.id}/confirm">'
-                            f'<button class="btn btn-primary btn-sm" type="submit">Проверить оплату</button></form>'
+                            + render_template("payment_confirm_button.html", {"PAYMENT_ID": esc(p.id)})
                         )
                     elif p.active_application_id is not None:
                         actions_cell = f'Привязан к заявлению #{p.active_application_id}'
@@ -510,11 +509,17 @@ def create_handler_class(ctx: PatentAppContext):
                     f"<tr><td>{esc(DOC_LABELS.get(d.doc_type.value, d.doc_type.value))}</td>"
                     f'<td><a href="{esc(d.file_url)}">{esc(d.file_name)}</a></td>'
                     f"<td>{badge}</td>"
-                    f'<td><form method="post" action="/officer/documents/{d.id}/verification">'
-                    f'<input type="hidden" name="application_id" value="{app.id}">'
-                    f'<input type="hidden" name="is_verified" value="{toggle_val}">'
-                    f'<button class="btn btn-secondary btn-sm" type="submit">{toggle_label}</button>'
-                    f"</form></td></tr>"
+                    f"<td>"
+                    + render_template(
+                        "officer_document_verification_form.html",
+                        {
+                            "DOC_ID": esc(d.id),
+                            "APP_ID": esc(app.id),
+                            "TOGGLE_VAL": esc(toggle_val),
+                            "TOGGLE_LABEL": esc(toggle_label),
+                        },
+                    )
+                    + "</td></tr>"
                 )
             docs_block = (
                 '<div class="table-wrap"><table><thead><tr>'
@@ -679,14 +684,7 @@ def create_handler_class(ctx: PatentAppContext):
                         )
                         return
                     if info["status"] == PaymentStatus.PENDING.value:
-                        actions_block = (
-                            f'<form method="post" action="/bank/pay/{esc(tx_id)}">'
-                            '<div class="actions">'
-                            '<button class="btn btn-success" name="decision" value="approve" type="submit">Подтвердить оплату</button>'
-                            '<button class="btn btn-danger" name="decision" value="reject" type="submit">Отклонить оплату</button>'
-                            '<a class="btn btn-secondary" href="/applicant">Вернуться на портал</a>'
-                            "</div></form>"
-                        )
+                        actions_block = render_template("bank_checkout_actions.html", {"TX_ID": esc(tx_id)})
                     else:
                         actions_block = (
                             f'<div class="alert alert-info">Операция завершена со статусом: {esc(info["status"])}.</div>'
