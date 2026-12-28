@@ -8,9 +8,15 @@ namespace Patentator.Infrastructure;
 
 public static class DependencyInjection
 {
-    public static IServiceCollection AddPatentInfrastructure(this IServiceCollection services, string connectionString)
+    public static IServiceCollection AddPatentInfrastructure(this IServiceCollection services, string connectionString) =>
+        services.AddPatentInfrastructure(_ => connectionString);
+
+    public static IServiceCollection AddPatentInfrastructure(
+        this IServiceCollection services,
+        Func<IServiceProvider, string> connectionStringFactory)
     {
-        services.AddDbContext<AppDbContext>(options => options.UseSqlite(connectionString));
+        services.AddDbContext<AppDbContext>((sp, options) =>
+            options.UseSqlite(connectionStringFactory(sp)));
         services.AddScoped<IPatentRepository, PatentRepository>();
         services.AddScoped<IPaymentGatewayClient, PaymentGatewayClient>();
         return services;

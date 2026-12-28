@@ -1,0 +1,372 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Patentator.Application;
+using Patentator.Application.Interfaces;
+using Patentator.Application.Models;
+using Patentator.Application.Services;
+using Patentator.Domain.Entities;
+using Patentator.Domain.Enums;
+using Patentator.Domain.Models;
+using Patentator.Infrastructure;
+using Patentator.Infrastructure.Persistence;
+
+namespace Patentator.Tests;
+
+public class PatentWorkflowTests
+{
+    private static async Task<(ServiceProvider Provider, string DbPath)> CreateTestScopeAsync()
+    {
+        var dbPath = Path.Combine(Path.GetTempPath(), $"patentator_unit_{Guid.NewGuid():N}.db");
+        var services = new ServiceCollection();
+        services.AddPatentInfrastructure($"Data Source={dbPath}");
+        services.AddPatentApplication();
+
+        var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        await db.Database.MigrateAsync();
+        await db.Database.ExecuteSqlRawAsync("PRAGMA foreign_keys = ON;");
+        return (provider, dbPath);
+    }
+
+    private static void CleanupDb(string dbPath)
+    {
+        foreach (var suffix in new[] { "", "-wal", "-shm" })
+        {
+            var path = dbPath + suffix;
+            if (File.Exists(path))
+            {
+                try { File.Delete(path); } catch { /* ignore */ }
+            }
+        }
+    }
+
+    private static List<NewDocument> MakeFullDocuments() =>
+    [
+        new(DocumentType.PASSPORT_TRANSLATION, "passport.pdf", "passport-bytes"u8.ToArray()),
+        new(DocumentType.MIGRATION_CARD, "migration.pdf", "migration-bytes"u8.ToArray()),
+        new(DocumentType.MEDICAL_CERTIFICATE, "med.pdf", "med-bytes"u8.ToArray()),
+        new(DocumentType.LANGUAGE_CERTIFICATE, "lang.pdf", "lang-bytes"u8.ToArray()),
+        new(DocumentType.NDFL_RECEIPT, "receipt.pdf", "receipt-bytes"u8.ToArray())
+    ];
+
+    private static async Task<int> RegisterApplicantAsync(
+        AuthService auth,
+        string phone,
+        string citizenship = "Узбекистан",
+        DateOnly? entryDate = null,
+        bool isHqs = false,
+        bool isHqsFamily = false,
+        bool isResettlement = false,
+        bool isResettlementFamily = false)
+    {
+        var req = await auth.RequestSmsCodeAsync(phone);
+        Assert.True(req.IsSuccess, req.Message);
+
+        var reg = await auth.RegisterAsync(new RegisterProfileCommand(
+            phone,
+            AuthService.DemoSmsCode,
+            "Рахимов Алишер Бахтиерович",
+            new DateOnly(1994, 3, 15),
+            citizenship,
+            "FA",
+            "1234567",
+            isHqs,
+            isHqsFamily,
+            isResettlement,
+            isResettlementFamily,
+            entryDate ?? DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-5),
+            "г. Тюмень, Центральный район, ул. Ленина, д. 1"));
+
+        Assert.True(reg.IsSuccess, reg.ErrorMessage);
+        Assert.NotNull(reg.UserId);
+        return reg.UserId!.Value;
+    }
+
+    private static async Task<int> LoginOfficerAsync(AuthService auth, string phone)
+    {
+        var res = await auth.LoginAsync(phone, AuthService.DemoSmsCode);
+        Assert.True(res.IsSuccess, res.ErrorMessage);
+        return res.UserId!.Value;
+    }
+
+    private static async Task<int> PayNdflAsync(
+        PatentApplicationService appService,
+        IPaymentGatewayClient gateway,
+        IPatentRepository repo,
+        int applicantId,
+        int months = 1)
+    {
+        var init = await appService.InitiateNdflPaymentAsync(applicantId, new InitiateNdflPaymentCommand(months));
+        Assert.True(init.IsSuccess, init.ErrorMessage);
+
+        Assert.True(await gateway.CompleteSessionAsync(init.ExternalTxId, true));
+        var confirm = await appService.ConfirmNdflPaymentAsync(applicantId, init.PaymentId!.Value);
+        Assert.True(confirm.IsSuccess, confirm.ErrorMessage);
+        Assert.Equal("CONFIRMED", confirm.PaymentStatus);
+
+        var stored = await repo.FindPaymentByIdAsync(init.PaymentId.Value, includeReceiptContent: true);
+        Assert.NotNull(stored);
+        Assert.Equal(6500m * months, stored!.Amount);
+        Assert.NotEmpty(stored.ReceiptContent);
+        Assert.NotNull(await repo.FindPaymentByReceiptNumberAsync(stored.ReceiptNumber));
+        Assert.NotNull(await repo.FindPaymentByExternalTxIdAsync(stored.ExternalTxId));
+
+        return init.PaymentId.Value;
+    }
+
+    [Fact]
+    public async Task FullCycle_WithRevision_DocVerification_Pickup_And_Typo_Works()
+    {
+        var (provider, dbPath) = await CreateTestScopeAsync();
+        try
+        {
+            using var scope = provider.CreateScope();
+            var repo = scope.ServiceProvider.GetRequiredService<IPatentRepository>();
+            var gateway = scope.ServiceProvider.GetRequiredService<IPaymentGatewayClient>();
+            var auth = scope.ServiceProvider.GetRequiredService<AuthService>();
+            var appService = scope.ServiceProvider.GetRequiredService<PatentApplicationService>();
+            var officerService = scope.ServiceProvider.GetRequiredService<PatentOfficerService>();
+
+            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            var entryDate = today.AddDays(-5);
+            var applicantId = await RegisterApplicantAsync(auth, "+79991112233", entryDate: entryDate);
+            var officer1Id = await LoginOfficerAsync(auth, "+79001110001");
+            var officer2Id = await LoginOfficerAsync(auth, "+79001110002");
+
+            var paymentId = await PayNdflAsync(appService, gateway, repo, applicantId, months: 2);
+
+            var div1 = await repo.FindDivisionByIdAsync(1);
+            Assert.NotNull(div1);
+            Assert.False(div1!.ServesAddress("Москва, Центральный район"));
+            Assert.True(div1.ServesAddress("г. Тюмень, Центральный район, ул. Ленина, д. 1"));
+
+            var badDiv = await appService.SubmitAsync(applicantId, new SubmitApplicationCommand(
+                paymentId, 1, entryDate, "г. Москва, Центральный район, д. 1", "FA", "1234567", MakeFullDocuments()), today);
+            Assert.False(badDiv.IsSuccess);
+
+            var submit = await appService.SubmitAsync(applicantId, new SubmitApplicationCommand(
+                paymentId, 1, entryDate, "г. Тюмень, Центральный район, ул. Ленина, д. 1", "FA", "1234567", MakeFullDocuments()), today);
+            Assert.True(submit.IsSuccess, submit.ErrorMessage);
+            var appId = submit.ApplicationId!.Value;
+
+            Assert.Single(await officerService.GetPendingQueueAsync(officer1Id));
+            Assert.Empty(await officerService.GetPendingQueueAsync(officer2Id));
+
+            // Idempotent re-confirmation keeps ActiveApplicationId locked.
+            var reconfirm = await appService.ConfirmNdflPaymentAsync(applicantId, paymentId);
+            Assert.True(reconfirm.IsSuccess);
+            var lockedPayment = await repo.FindPaymentByIdAsync(paymentId);
+            Assert.Equal(appId, lockedPayment!.ActiveApplicationId);
+
+            Assert.True((await officerService.StartReviewAsync(officer1Id, appId)).IsSuccess);
+            Assert.False((await officerService.ApproveAsync(officer2Id, appId, today)).IsSuccess);
+            Assert.False((await officerService.RejectAsync(officer2Id, appId, "Чужая заявка")).IsSuccess);
+
+            var docs = await repo.GetDocumentsByAppIdAsync(appId);
+            Assert.True((await officerService.SetDocumentVerificationAsync(officer1Id, docs[0].Id, true)).IsSuccess);
+            var updatedDoc = await repo.GetDocumentByIdAsync(docs[0].Id);
+            Assert.True(updatedDoc!.IsVerified);
+
+            Assert.True((await officerService.RequestRevisionAsync(officer1Id, appId, "Нужен перевод паспорта и адрес ПВС")).IsSuccess);
+            var openRev = await appService.GetOpenRevisionRequestAsync(applicantId, appId);
+            Assert.NotNull(openRev);
+
+            // Wrong revisionRequestId must fail.
+            var wrongRev = await appService.SubmitRevisionAsync(applicantId, new SubmitRevisionCommand(
+                appId, openRev!.Id + 999, 2, entryDate, "г. Тюмень, ул. 50 лет Октября, д. 63", "FB", "7654321"), today);
+            Assert.False(wrongRev.IsSuccess);
+
+            var validRev = await appService.SubmitRevisionAsync(applicantId, new SubmitRevisionCommand(
+                appId,
+                openRev.Id,
+                2,
+                entryDate,
+                "г. Тюмень, ул. 50 лет Октября, д. 63",
+                "FB",
+                "7654321",
+                "Исправил",
+                [new(DocumentType.PASSPORT_TRANSLATION, "passport_v2.pdf", "v2"u8.ToArray())]), today);
+            Assert.True(validRev.IsSuccess, validRev.ErrorMessage);
+
+            var afterRev = await repo.GetByIdAsync(appId);
+            Assert.Null(afterRev!.OfficerId);
+            Assert.Equal(ApplicationStatus.SUBMITTED, afterRev.CurrentStatus);
+
+            Assert.True((await officerService.StartReviewAsync(officer2Id, appId)).IsSuccess);
+            var approved = await officerService.ApproveAsync(officer2Id, appId, today);
+            Assert.True(approved.IsSuccess, approved.Message);
+            var patentId = approved.PatentId!.Value;
+
+            var patent = await repo.GetPatentByIdAsync(patentId);
+            Assert.NotNull(patent);
+            Assert.Equal("72", patent!.Series);
+            Assert.Equal("Тюменская область", patent.Territory);
+            Assert.Equal(entryDate.AddDays(45), patent.PickupDeadline);
+
+            Assert.False((await officerService.RecordPatentPickupAsync(officer2Id, patentId, false, true)).IsSuccess);
+            Assert.True((await officerService.RecordPatentPickupAsync(officer2Id, patentId, true, false)).IsSuccess);
+            Assert.False((await officerService.RecordPatentPickupAsync(officer2Id, patentId, true, true)).IsSuccess);
+
+            var typo = await appService.ReportTypoAsync(applicantId, new ReportTypoCommand(
+                patentId, "full_name", "Рахимов Алишер Бахтиерович (испр.)", "Опечатка"));
+            Assert.True(typo.IsSuccess);
+            Assert.Single(await officerService.GetOpenTypoRequestsAsync(officer2Id));
+
+            var resolved = await officerService.ResolveTypoAsync(officer2Id, typo.TypoId!.Value, true, "Исправлено");
+            Assert.True(resolved.IsSuccess);
+            Assert.Empty(await officerService.GetOpenTypoRequestsAsync(officer2Id));
+            Assert.False((await officerService.ResolveTypoAsync(officer2Id, typo.TypoId.Value, false, "Повтор")).IsSuccess);
+
+            var updatedPatent = await repo.GetPatentByIdAsync(patentId);
+            Assert.Equal("Рахимов Алишер Бахтиерович (испр.)", updatedPatent!.FullName);
+        }
+        finally
+        {
+            await provider.DisposeAsync();
+            CleanupDb(dbPath);
+        }
+    }
+
+    [Fact]
+    public async Task PaymentReuseAfterReject_And_OverdueUsesSubmittedAt_Work()
+    {
+        var (provider, dbPath) = await CreateTestScopeAsync();
+        try
+        {
+            using var scope = provider.CreateScope();
+            var repo = scope.ServiceProvider.GetRequiredService<IPatentRepository>();
+            var gateway = scope.ServiceProvider.GetRequiredService<IPaymentGatewayClient>();
+            var auth = scope.ServiceProvider.GetRequiredService<AuthService>();
+            var appService = scope.ServiceProvider.GetRequiredService<PatentApplicationService>();
+            var officerService = scope.ServiceProvider.GetRequiredService<PatentOfficerService>();
+
+            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            var lateEntry = today.AddDays(-35);
+            var applicantId = await RegisterApplicantAsync(auth, "+79997778899", entryDate: lateEntry);
+            var officerId = await LoginOfficerAsync(auth, "+79001110001");
+            var paymentId = await PayNdflAsync(appService, gateway, repo, applicantId);
+
+            var submit1 = await appService.SubmitAsync(applicantId, new SubmitApplicationCommand(
+                paymentId, 1, lateEntry, "г. Тюмень, ул. Ленина, д. 2", "FA", "2223334", MakeFullDocuments()), today);
+            Assert.True(submit1.IsSuccess);
+            Assert.True(submit1.IsOverdue);
+
+            Assert.True((await officerService.StartReviewAsync(officerId, submit1.ApplicationId!.Value)).IsSuccess);
+            Assert.True((await officerService.RejectAsync(officerId, submit1.ApplicationId.Value, "Переподать")).IsSuccess);
+
+            // Payment is unlocked and reusable after rejection.
+            var submit2 = await appService.SubmitAsync(applicantId, new SubmitApplicationCommand(
+                paymentId, 1, lateEntry, "г. Тюмень, ул. Ленина, д. 2", "FA", "2223334", MakeFullDocuments()), today);
+            Assert.True(submit2.IsSuccess);
+
+            // Revision after day 30 must compare updated entry_date against original submittedAt (not current date).
+            var timelyEntry = today.AddDays(-5);
+            var timelyApplicant = await RegisterApplicantAsync(auth, "+79997778800", entryDate: timelyEntry);
+            var timelyPay = await PayNdflAsync(appService, gateway, repo, timelyApplicant);
+            var timelySub = await appService.SubmitAsync(timelyApplicant, new SubmitApplicationCommand(
+                timelyPay, 1, timelyEntry, "г. Тюмень, ул. Ленина, д. 2", "FB", "3334445", MakeFullDocuments()), today);
+            Assert.True(timelySub.IsSuccess);
+            Assert.False(timelySub.IsOverdue);
+            var timelyId = timelySub.ApplicationId!.Value;
+
+            Assert.True((await officerService.StartReviewAsync(officerId, timelyId)).IsSuccess);
+            Assert.True((await officerService.RequestRevisionAsync(officerId, timelyId, "Уточнить паспорт")).IsSuccess);
+            var openRev = await appService.GetOpenRevisionRequestAsync(timelyApplicant, timelyId);
+            var lateCurrentDate = today.AddDays(40);
+            var revResult = await appService.SubmitRevisionAsync(timelyApplicant, new SubmitRevisionCommand(
+                timelyId, openRev!.Id, 1, timelyEntry, "г. Тюмень, ул. Ленина, д. 2", "FC", "3334445"), lateCurrentDate);
+            Assert.True(revResult.IsSuccess, revResult.ErrorMessage);
+            Assert.False(revResult.IsOverdue);
+
+            // Future entry_date must be rejected on registration and submission.
+            var futureReg = await auth.RegisterAsync(new RegisterProfileCommand(
+                "+79991234500", AuthService.DemoSmsCode, "Тест", new DateOnly(1995, 1, 1),
+                "Узбекистан", "AA", "111", false, false, false, false, today.AddDays(3), "г. Тюмень"));
+            Assert.False(futureReg.IsSuccess);
+        }
+        finally
+        {
+            await provider.DisposeAsync();
+            CleanupDb(dbPath);
+        }
+    }
+
+    [Fact]
+    public async Task EligibilityExclusions_BlockNonEligibleApplicants()
+    {
+        var (provider, dbPath) = await CreateTestScopeAsync();
+        try
+        {
+            using var scope = provider.CreateScope();
+            var auth = scope.ServiceProvider.GetRequiredService<AuthService>();
+            var appService = scope.ServiceProvider.GetRequiredService<PatentApplicationService>();
+
+            var ids = new[]
+            {
+                await RegisterApplicantAsync(auth, "+79995550001", citizenship: "Франция"),
+                await RegisterApplicantAsync(auth, "+79995550002", isHqs: true),
+                await RegisterApplicantAsync(auth, "+79995550003", isHqsFamily: true),
+                await RegisterApplicantAsync(auth, "+79995550004", isResettlement: true),
+                await RegisterApplicantAsync(auth, "+79995550005", isResettlementFamily: true)
+            };
+
+            foreach (var id in ids)
+            {
+                var access = await appService.GetAccessCheckAsync(id);
+                Assert.False(access.IsApplicable);
+
+                var pay = await appService.InitiateNdflPaymentAsync(id, new InitiateNdflPaymentCommand(1));
+                Assert.False(pay.IsSuccess);
+                Assert.Equal("FORBIDDEN", pay.ErrorCode);
+            }
+        }
+        finally
+        {
+            await provider.DisposeAsync();
+            CleanupDb(dbPath);
+        }
+    }
+
+    [Fact]
+    public async Task OptimisticConcurrency_And_MissingDbConfigRule_AreHandledExplicitly()
+    {
+        var (provider, dbPath) = await CreateTestScopeAsync();
+        try
+        {
+            using var scope = provider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var repo = scope.ServiceProvider.GetRequiredService<IPatentRepository>();
+            var gateway = scope.ServiceProvider.GetRequiredService<IPaymentGatewayClient>();
+            var auth = scope.ServiceProvider.GetRequiredService<AuthService>();
+            var appService = scope.ServiceProvider.GetRequiredService<PatentApplicationService>();
+            var officerService = scope.ServiceProvider.GetRequiredService<PatentOfficerService>();
+
+            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            var entry = today.AddDays(-10);
+            var applicantId = await RegisterApplicantAsync(auth, "+79994443322", entryDate: entry);
+            var officerId = await LoginOfficerAsync(auth, "+79001110001");
+            var paymentId = await PayNdflAsync(appService, gateway, repo, applicantId);
+
+            var sub = await appService.SubmitAsync(applicantId, new SubmitApplicationCommand(
+                paymentId, 1, entry, "г. Тюмень, ул. Республики, д. 1", "FA", "1234567", MakeFullDocuments()), today);
+            var appId = sub.ApplicationId!.Value;
+            Assert.True((await officerService.StartReviewAsync(officerId, appId)).IsSuccess);
+
+            var staleApp = await repo.GetByIdAsync(appId);
+            Assert.True((await officerService.RejectAsync(officerId, appId, "Отказ")).IsSuccess);
+
+            var staleBundle = staleApp!.RequestRevision(officerId, "Устаревший снимок", DateTime.UtcNow);
+            var saveRes = await repo.SaveBundleAsync(staleBundle);
+            Assert.False(saveRes.IsSuccess);
+
+            await db.ConfigRules.Where(x => x.RuleKey == "ndfl_monthly_rate").ExecuteDeleteAsync();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => repo.GetRulesConfigAsync());
+        }
+        finally
+        {
+            await provider.DisposeAsync();
+            CleanupDb(dbPath);
+        }
+    }
+}

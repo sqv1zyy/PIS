@@ -8,15 +8,19 @@ using Patentator.Infrastructure.Persistence;
 
 var builder = WebApplication.CreateBuilder(args);
 
-var configuredConnection = builder.Configuration.GetConnectionString("DefaultConnection");
-if (string.IsNullOrWhiteSpace(configuredConnection))
+builder.Services.AddPatentInfrastructure(sp =>
 {
-    var dbPath = Path.GetFullPath(Path.Combine(builder.Environment.ContentRootPath, "..", "data", "patentator.db"));
-    Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
-    configuredConnection = $"Data Source={dbPath}";
-}
+    var configuredConnection = sp.GetRequiredService<IConfiguration>().GetConnectionString("DefaultConnection");
+    if (!string.IsNullOrWhiteSpace(configuredConnection))
+    {
+        return configuredConnection;
+    }
 
-builder.Services.AddPatentInfrastructure(configuredConnection);
+    var env = sp.GetRequiredService<IHostEnvironment>();
+    var dbPath = Path.GetFullPath(Path.Combine(env.ContentRootPath, "..", "data", "patentator.db"));
+    Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
+    return $"Data Source={dbPath}";
+});
 builder.Services.AddPatentApplication();
 
 builder.Services.AddControllers()

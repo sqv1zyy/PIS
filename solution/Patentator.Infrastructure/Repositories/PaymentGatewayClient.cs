@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
@@ -77,7 +78,7 @@ public class PaymentGatewayClient(AppDbContext db) : IPaymentGatewayClient
                     $"Номер квитанции: {receiptNumber}\n" +
                     $"ID операции банка: {externalTxId}\n" +
                     $"ID платежа: {row.PaymentId}\n" +
-                    $"Сумма: {row.Amount:F2} RUB\n" +
+                    $"Сумма: {row.Amount.ToString("F2", CultureInfo.InvariantCulture)} RUB\n" +
                     $"Статус: CONFIRMED\n" +
                     $"Дата оплаты: {now:O}\n";
                 var receiptBytes = Encoding.UTF8.GetBytes(receiptText);
