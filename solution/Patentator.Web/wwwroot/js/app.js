@@ -1,0 +1,92 @@
+import { apiRequest } from "./apiClient.js";
+import { PatentApplicationForm } from "./patentApplicationForm.js";
+import { renderBankCheckoutView, renderLoginView, renderRegisterView } from "./authView.js";
+import { renderApplicantDashboard } from "./applicantView.js";
+import { clearOfficerViewState, renderOfficerDashboard } from "./officerView.js";
+
+const navEl = document.getElementById("main-nav");
+const flashEl = document.getElementById("flash-region");
+const rootEl = document.getElementById("app-root");
+const appForm = new PatentApplicationForm(flashEl);
+
+let currentUser = null;
+
+function renderNav(user) {
+  if (!user) {
+    navEl.innerHTML = `
+      <a href="#/login">Вход</a>
+      <a href="#/register">Регистрация</a>
+    `;
+    return;
+  }
+
+  const roleHome = user.role === "OFFICER" ? "#/officer" : "#/applicant";
+  const roleLabel = user.role === "OFFICER" ? "Кабинет инспектора" : "Кабинет заявителя";
+  navEl.innerHTML = `
+    <a href="${roleHome}">${roleLabel}</a>
+    <button type="button" id="btn-logout">Выйти</button>
+  `;
+
+  document.getElementById("btn-logout").addEventListener("click", async () => {
+    await apiRequest("/api/sessions/current", { method: "DELETE" });
+    currentUser = null;
+    clearOfficerViewState();
+    appForm.clearFlash();
+    window.location.hash = "#/login";
+    await route();
+  });
+}
+
+async function fetchMe() {
+  const res = await apiRequest("/api/me");
+  currentUser = res.ok ? res.data : null;
+  renderNav(currentUser);
+  return currentUser;
+}
+
+async function navigate(target) {
+  if (target.startsWith("/bank/pay/")) {
+    window.history.pushState(null, "", target);
+    await route();
+    return;
+  }
+  window.location.hash = target.startsWith("#") ? target : `#${target}`;
+}
+
+async function route() {
+  const path = window.location.pathname;
+  if (path.startsWith("/bank/pay/")) {
+    await fetchMe();
+    const txId = decodeURIComponent(path.slice("/bank/pay/".length));
+    await renderBankCheckoutView(rootEl, appForm, txId, async () => {
+      window.history.pushState(null, "", "/");
+      window.location.hash = "#/applicant";
+      await route();
+    });
+    return;
+  }
+
+  const user = await fetchMe();
+  const hash = window.location.hash || "";
+
+  if (!user) {
+    clearOfficerViewState();
+    if (hash === "#/register") {
+      renderRegisterView(rootEl, appForm, route);
+    } else {
+      renderLoginView(rootEl, appForm, route);
+    }
+    return;
+  }
+
+  if (user.role === "OFFICER") {
+    await renderOfficerDashboard(rootEl, user, appForm);
+  } else {
+    clearOfficerViewState();
+    await renderApplicantDashboard(rootEl, user, appForm, navigate);
+  }
+}
+
+window.addEventListener("hashchange", route);
+window.addEventListener("popstate", route);
+route();
