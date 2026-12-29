@@ -18,6 +18,7 @@ public sealed record PaymentSessionInfo(string ExternalTxId, string PaymentUrl);
 
 public sealed record GatewayReceiptResult(
     bool IsPaid,
+    PaymentStatus Status = PaymentStatus.PENDING,
     string ReceiptNumber = "",
     string ReceiptFileUrl = "",
     byte[]? ReceiptContent = null,
@@ -65,4 +66,5 @@ public sealed record SaveResult(
     bool IsSuccess,
     int? ApplicationId = null,
     int? PatentId = null,
-    string ErrorMessage = "");
+    string ErrorMessage = "",
+    bool IsConflict = false);

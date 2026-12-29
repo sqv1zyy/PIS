@@ -359,9 +359,86 @@ public class PatentWorkflowTests
             var staleBundle = staleApp!.RequestRevision(officerId, "Устаревший снимок", DateTime.UtcNow);
             var saveRes = await repo.SaveBundleAsync(staleBundle);
             Assert.False(saveRes.IsSuccess);
+            Assert.True(saveRes.IsConflict);
 
             await db.ConfigRules.Where(x => x.RuleKey == "ndfl_monthly_rate").ExecuteDeleteAsync();
             await Assert.ThrowsAsync<InvalidOperationException>(() => repo.GetRulesConfigAsync());
+        }
+        finally
+        {
+            await provider.DisposeAsync();
+            CleanupDb(dbPath);
+        }
+    }
+
+    [Fact]
+    public async Task ParallelTypoFixes_PaymentLockPreserved_And_GatewayFailedStatus_Work()
+    {
+        var (provider, dbPath) = await CreateTestScopeAsync();
+        try
+        {
+            using var scope = provider.CreateScope();
+            var repo = scope.ServiceProvider.GetRequiredService<IPatentRepository>();
+            var gateway = scope.ServiceProvider.GetRequiredService<IPaymentGatewayClient>();
+            var auth = scope.ServiceProvider.GetRequiredService<AuthService>();
+            var appService = scope.ServiceProvider.GetRequiredService<PatentApplicationService>();
+            var officerService = scope.ServiceProvider.GetRequiredService<PatentOfficerService>();
+
+            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            var entry = today.AddDays(-5);
+            var applicantId = await RegisterApplicantAsync(auth, "+79993334455", entryDate: entry);
+            var officerId = await LoginOfficerAsync(auth, "+79001110001");
+
+            // Gateway failure returns explicit PaymentStatus.FAILED.
+            var failedInit = await appService.InitiateNdflPaymentAsync(applicantId, new InitiateNdflPaymentCommand(1));
+            Assert.True(failedInit.IsSuccess);
+            Assert.True(await gateway.CompleteSessionAsync(failedInit.ExternalTxId, false));
+            var failedConfirm = await appService.ConfirmNdflPaymentAsync(applicantId, failedInit.PaymentId!.Value);
+            Assert.False(failedConfirm.IsSuccess);
+            Assert.Equal("FAILED", failedConfirm.PaymentStatus);
+
+            // Payment lock cannot be wiped by SaveNdflPaymentAsync with stale ActiveApplicationId = null.
+            var paymentId = await PayNdflAsync(appService, gateway, repo, applicantId);
+            var staleUnboundPayment = await repo.FindPaymentByIdAsync(paymentId);
+            Assert.Null(staleUnboundPayment!.ActiveApplicationId);
+
+            var sub = await appService.SubmitAsync(applicantId, new SubmitApplicationCommand(
+                paymentId, 1, entry, "г. Тюмень, Центральный район, ул. Ленина, д. 5", "FA", "7778889", MakeFullDocuments()), today);
+            Assert.True(sub.IsSuccess);
+            var appId = sub.ApplicationId!.Value;
+
+            await repo.SaveNdflPaymentAsync(staleUnboundPayment);
+            var boundPayment = await repo.FindPaymentByIdAsync(paymentId);
+            Assert.Equal(appId, boundPayment!.ActiveApplicationId);
+
+            Assert.True((await officerService.StartReviewAsync(officerId, appId)).IsSuccess);
+            var approved = await officerService.ApproveAsync(officerId, appId, today);
+            Assert.True(approved.IsSuccess);
+            var patentId = approved.PatentId!.Value;
+
+            // Two interleaved typo fixes on different fields must NOT overwrite each other.
+            var typo1 = await appService.ReportTypoAsync(applicantId, new ReportTypoCommand(
+                patentId, "full_name", "Рахимов Алишер (обновл.)", "ФИО"));
+            var typo2 = await appService.ReportTypoAsync(applicantId, new ReportTypoCommand(
+                patentId, "citizenship", "Таджикистан", "Гражданство"));
+            Assert.True(typo1.IsSuccess && typo2.IsSuccess);
+
+            var stalePatent1 = (await repo.GetPatentByIdAsync(patentId))!;
+            var stalePatent2 = (await repo.GetPatentByIdAsync(patentId))!;
+            var t1 = (await repo.GetTypoByIdAsync(typo1.TypoId!.Value))!;
+            var t2 = (await repo.GetTypoByIdAsync(typo2.TypoId!.Value))!;
+
+            stalePatent1.ApplyTypoCorrection(t1.FieldName, t1.ExpectedValue);
+            t1.Resolve(officerId, true, "Ок 1", DateTime.UtcNow);
+            Assert.True((await repo.ResolveTypoAtomicallyAsync(stalePatent1, t1)).IsSuccess);
+
+            stalePatent2.ApplyTypoCorrection(t2.FieldName, t2.ExpectedValue);
+            t2.Resolve(officerId, true, "Ок 2", DateTime.UtcNow);
+            Assert.True((await repo.ResolveTypoAtomicallyAsync(stalePatent2, t2)).IsSuccess);
+
+            var finalPatent = await repo.GetPatentByIdAsync(patentId);
+            Assert.Equal("Рахимов Алишер (обновл.)", finalPatent!.FullName);
+            Assert.Equal("Таджикистан", finalPatent.Citizenship);
         }
         finally
         {

@@ -201,16 +201,16 @@ public class PatentRepository(AppDbContext db) : IPatentRepository
             }
             else
             {
+                // Never touch active_application_id here: binding/releasing is handled exclusively inside SaveBundleAsync.
                 await db.NdflPayments
-                    .Where(x => x.Id == payment.Id)
+                    .Where(x => x.Id == payment.Id && x.PaymentStatus != PaymentStatus.CONFIRMED)
                     .ExecuteUpdateAsync(s => s
                         .SetProperty(x => x.ExternalTxId, payment.ExternalTxId)
                         .SetProperty(x => x.ReceiptNumber, payment.ReceiptNumber)
                         .SetProperty(x => x.ReceiptFileUrl, payment.ReceiptFileUrl)
                         .SetProperty(x => x.ReceiptContent, payment.ReceiptContent)
                         .SetProperty(x => x.PaymentStatus, payment.PaymentStatus)
-                        .SetProperty(x => x.PaymentDate, payment.PaymentDate)
-                        .SetProperty(x => x.ActiveApplicationId, payment.ActiveApplicationId), ct);
+                        .SetProperty(x => x.PaymentDate, payment.PaymentDate), ct);
             }
 
             await tx.CommitAsync(ct);
@@ -517,10 +517,15 @@ public class PatentRepository(AppDbContext db) : IPatentRepository
             await tx.CommitAsync(ct);
             return new SaveResult(true, app.Id, patentId);
         }
+        catch (InvalidOperationException ex)
+        {
+            await tx.RollbackAsync(ct);
+            return new SaveResult(false, ErrorMessage: ex.Message, IsConflict: true);
+        }
         catch (Exception ex)
         {
             await tx.RollbackAsync(ct);
-            return new SaveResult(false, ErrorMessage: ex.Message);
+            return new SaveResult(false, ErrorMessage: ex.Message, IsConflict: false);
         }
         finally
         {
@@ -567,10 +572,15 @@ public class PatentRepository(AppDbContext db) : IPatentRepository
             await tx.CommitAsync(ct);
             return new SaveResult(true, history.ApplicationId, patent.Id);
         }
+        catch (InvalidOperationException ex)
+        {
+            await tx.RollbackAsync(ct);
+            return new SaveResult(false, ErrorMessage: ex.Message, IsConflict: true);
+        }
         catch (Exception ex)
         {
             await tx.RollbackAsync(ct);
-            return new SaveResult(false, ErrorMessage: ex.Message);
+            return new SaveResult(false, ErrorMessage: ex.Message, IsConflict: false);
         }
         finally
         {
@@ -623,14 +633,22 @@ public class PatentRepository(AppDbContext db) : IPatentRepository
         {
             if (patent is not null)
             {
-                await db.Patents
-                    .Where(p => p.Id == patent.Id)
-                    .ExecuteUpdateAsync(s => s
-                        .SetProperty(p => p.FullName, patent.FullName)
-                        .SetProperty(p => p.BirthDate, patent.BirthDate)
-                        .SetProperty(p => p.Citizenship, patent.Citizenship)
-                        .SetProperty(p => p.PassportData, patent.PassportData)
-                        .SetProperty(p => p.Territory, patent.Territory), ct);
+                // Update only the specific field referenced by the typo request to avoid overwriting concurrent corrections.
+                var targetQuery = db.Patents.Where(p => p.Id == patent.Id);
+                var patentAffected = typo.FieldName switch
+                {
+                    "full_name" => await targetQuery.ExecuteUpdateAsync(s => s.SetProperty(p => p.FullName, patent.FullName), ct),
+                    "birth_date" => await targetQuery.ExecuteUpdateAsync(s => s.SetProperty(p => p.BirthDate, patent.BirthDate), ct),
+                    "citizenship" => await targetQuery.ExecuteUpdateAsync(s => s.SetProperty(p => p.Citizenship, patent.Citizenship), ct),
+                    "passport_data" => await targetQuery.ExecuteUpdateAsync(s => s.SetProperty(p => p.PassportData, patent.PassportData), ct),
+                    "territory" => await targetQuery.ExecuteUpdateAsync(s => s.SetProperty(p => p.Territory, patent.Territory), ct),
+                    _ => throw new InvalidOperationException($"Неизвестное поле патента: {typo.FieldName}")
+                };
+
+                if (patentAffected != 1)
+                {
+                    throw new InvalidOperationException("Связанный патент не найден при сохранении исправления.");
+                }
             }
 
             var affected = await db.TypoCorrectionRequests
@@ -649,10 +667,15 @@ public class PatentRepository(AppDbContext db) : IPatentRepository
             await tx.CommitAsync(ct);
             return new SaveResult(true, PatentId: typo.PatentId);
         }
+        catch (InvalidOperationException ex)
+        {
+            await tx.RollbackAsync(ct);
+            return new SaveResult(false, ErrorMessage: ex.Message, IsConflict: true);
+        }
         catch (Exception ex)
         {
             await tx.RollbackAsync(ct);
-            return new SaveResult(false, ErrorMessage: ex.Message);
+            return new SaveResult(false, ErrorMessage: ex.Message, IsConflict: false);
         }
         finally
         {

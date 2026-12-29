@@ -143,13 +143,14 @@ public class PaymentGatewayClient(AppDbContext db) : IPaymentGatewayClient
 
         if (row is null)
         {
-            return new GatewayReceiptResult(false, ErrorMessage: "Операция не найдена в платежном шлюзе.");
+            return new GatewayReceiptResult(false, PaymentStatus.PENDING, ErrorMessage: "Операция не найдена в платежном шлюзе.");
         }
 
         if (row.Status == PaymentStatus.CONFIRMED)
         {
             return new GatewayReceiptResult(
                 true,
+                PaymentStatus.CONFIRMED,
                 row.ReceiptNumber,
                 $"/api/payments/{row.PaymentId}/receipt",
                 row.ReceiptContent,
@@ -158,9 +159,9 @@ public class PaymentGatewayClient(AppDbContext db) : IPaymentGatewayClient
 
         if (row.Status == PaymentStatus.FAILED)
         {
-            return new GatewayReceiptResult(false, ErrorMessage: "Банк отклонил операцию оплаты.");
+            return new GatewayReceiptResult(false, PaymentStatus.FAILED, ErrorMessage: "Банк отклонил операцию оплаты.");
         }
 
-        return new GatewayReceiptResult(false, ErrorMessage: "Оплата еще не подтверждена в банке.");
+        return new GatewayReceiptResult(false, PaymentStatus.PENDING, ErrorMessage: "Оплата еще не подтверждена в банке.");
     }
 }

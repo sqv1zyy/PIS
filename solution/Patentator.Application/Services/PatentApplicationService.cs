@@ -153,7 +153,7 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
         }
 
         var receipt = await gateway.FetchReceiptAsync(payment.ExternalTxId, ct);
-        if (receipt.IsPaid)
+        if (receipt.IsPaid && receipt.Status == PaymentStatus.CONFIRMED)
         {
             payment.MarkConfirmed(
                 receipt.ReceiptNumber,
@@ -170,7 +170,7 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
                 payment.ReceiptFileUrl);
         }
 
-        if (receipt.ErrorMessage.Contains("отклонил", StringComparison.OrdinalIgnoreCase))
+        if (receipt.Status == PaymentStatus.FAILED)
         {
             payment.MarkFailed();
             await repo.SaveNdflPaymentAsync(payment, ct);
@@ -242,7 +242,10 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
         var saveResult = await repo.SaveBundleAsync(bundle, ct);
         if (!saveResult.IsSuccess)
         {
-            return new SubmitResult(false, ErrorMessage: saveResult.ErrorMessage, ErrorCode: "CONFLICT");
+            return new SubmitResult(
+                false,
+                ErrorMessage: saveResult.ErrorMessage,
+                ErrorCode: saveResult.IsConflict ? "CONFLICT" : "INTERNAL");
         }
 
         return new SubmitResult(
@@ -321,7 +324,10 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
         var saveResult = await repo.SaveBundleAsync(bundle, ct);
         if (!saveResult.IsSuccess)
         {
-            return new SubmitResult(false, ErrorMessage: saveResult.ErrorMessage, ErrorCode: "CONFLICT");
+            return new SubmitResult(
+                false,
+                ErrorMessage: saveResult.ErrorMessage,
+                ErrorCode: saveResult.IsConflict ? "CONFLICT" : "INTERNAL");
         }
 
         return new SubmitResult(

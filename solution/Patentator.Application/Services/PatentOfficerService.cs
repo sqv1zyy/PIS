@@ -122,7 +122,7 @@ public class PatentOfficerService(IPatentRepository repo)
         var saveResult = await repo.SaveBundleAsync(bundle, ct);
         if (!saveResult.IsSuccess)
         {
-            return new ReviewResult(false, Message: saveResult.ErrorMessage, ErrorCode: "CONFLICT");
+            return new ReviewResult(false, Message: saveResult.ErrorMessage, ErrorCode: saveResult.IsConflict ? "CONFLICT" : "INTERNAL");
         }
 
         return new ReviewResult(true, app.CurrentStatus.ToString(), "Заявление взято в работу.");
@@ -181,7 +181,7 @@ public class PatentOfficerService(IPatentRepository repo)
         var saveResult = await repo.SaveBundleAsync(bundle, ct);
         if (!saveResult.IsSuccess)
         {
-            return new ReviewResult(false, Message: saveResult.ErrorMessage, ErrorCode: "CONFLICT");
+            return new ReviewResult(false, Message: saveResult.ErrorMessage, ErrorCode: saveResult.IsConflict ? "CONFLICT" : "INTERNAL");
         }
 
         return new ReviewResult(true, app.CurrentStatus.ToString(), "Заявление возвращено заявителю на доработку.");
@@ -246,7 +246,7 @@ public class PatentOfficerService(IPatentRepository repo)
         var saveResult = await repo.SaveBundleAsync(bundle, ct);
         if (!saveResult.IsSuccess)
         {
-            return new DecisionResult(false, Message: saveResult.ErrorMessage, ErrorCode: "CONFLICT");
+            return new DecisionResult(false, Message: saveResult.ErrorMessage, ErrorCode: saveResult.IsConflict ? "CONFLICT" : "INTERNAL");
         }
 
         return new DecisionResult(
@@ -289,7 +289,7 @@ public class PatentOfficerService(IPatentRepository repo)
         var saveResult = await repo.SaveBundleAsync(bundle, ct);
         if (!saveResult.IsSuccess)
         {
-            return new DecisionResult(false, Message: saveResult.ErrorMessage, ErrorCode: "CONFLICT");
+            return new DecisionResult(false, Message: saveResult.ErrorMessage, ErrorCode: saveResult.IsConflict ? "CONFLICT" : "INTERNAL");
         }
 
         return new DecisionResult(true, Status: app.CurrentStatus.ToString(), Message: "По заявлению вынесен отказ. Блокировка платежа снята.");
@@ -347,7 +347,7 @@ public class PatentOfficerService(IPatentRepository repo)
         var saveResult = await repo.RecordPatentPickupAtomicallyAsync(patent, history, ct);
         if (!saveResult.IsSuccess)
         {
-            return new DecisionResult(false, Message: saveResult.ErrorMessage, ErrorCode: "CONFLICT");
+            return new DecisionResult(false, Message: saveResult.ErrorMessage, ErrorCode: saveResult.IsConflict ? "CONFLICT" : "INTERNAL");
         }
 
         return new DecisionResult(true, patent.Id, "PICKED_UP", isOverdue, comment);
@@ -418,7 +418,7 @@ public class PatentOfficerService(IPatentRepository repo)
         var saveResult = await repo.ResolveTypoAtomicallyAsync(targetPatent, typo, ct);
         if (!saveResult.IsSuccess)
         {
-            return new TypoResult(false, Message: saveResult.ErrorMessage, ErrorCode: "CONFLICT");
+            return new TypoResult(false, Message: saveResult.ErrorMessage, ErrorCode: saveResult.IsConflict ? "CONFLICT" : "INTERNAL");
         }
 
         return new TypoResult(
