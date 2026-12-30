@@ -36,7 +36,7 @@ export async function renderApplicationSubmitForm(container, user, access, form,
         </div>
         <div class="field">
           <label for="app-entry">Дата въезда в РФ</label>
-          <input id="app-entry" type="date" value="${escapeHtml(user.entry_date)}" required>
+          <input id="app-entry" type="date" value="${escapeHtml(user.entry_date)}" readonly required>
         </div>
         <div class="field form-full">
           <label for="app-stay">Адрес пребывания в РФ</label>

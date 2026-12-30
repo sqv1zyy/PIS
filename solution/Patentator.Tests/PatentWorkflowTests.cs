@@ -88,6 +88,8 @@ public class PatentWorkflowTests
 
     private static async Task<int> LoginOfficerAsync(AuthService auth, string phone)
     {
+        var req = await auth.RequestSmsCodeAsync(phone);
+        Assert.True(req.IsSuccess, req.Message);
         var res = await auth.LoginAsync(phone, AuthService.DemoSmsCode);
         Assert.True(res.IsSuccess, res.ErrorMessage);
         return res.UserId!.Value;
@@ -573,6 +575,82 @@ public class PatentWorkflowTests
             Assert.Empty(filteredBundle.Documents);
             Assert.Equal(string.Empty, filteredBundle.Application.PassportNumber);
             Assert.Equal("Повторная подача после доработки: Обновлены анкетные данные.", filteredBundle.HistoryRecord!.Comment);
+
+            // SMS verification must reject demo code 123456 when already used, not requested, or expired.
+            var unrequestedPhone = "+79990001199";
+            var loginUsedCode = await auth.LoginAsync("+79001110001", AuthService.DemoSmsCode);
+            Assert.False(loginUsedCode.IsSuccess);
+            Assert.Equal("UNAUTHORIZED", loginUsedCode.ErrorCode);
+
+            var loginNoRequest = await auth.LoginAsync("+79001110002", AuthService.DemoSmsCode);
+            Assert.False(loginNoRequest.IsSuccess);
+            Assert.Equal("UNAUTHORIZED", loginNoRequest.ErrorCode);
+
+            var regNoRequest = await auth.RegisterAsync(new RegisterProfileCommand(
+                unrequestedPhone, AuthService.DemoSmsCode, "Без SMS", new DateOnly(1995, 1, 1),
+                "Узбекистан", "AA", "1112223", false, false, false, false, entry, stayAddress));
+            Assert.False(regNoRequest.IsSuccess);
+            Assert.Equal("VALIDATION", regNoRequest.ErrorCode);
+
+            // Expired SMS code must be rejected even if code equals 123456.
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            Assert.True((await auth.RequestSmsCodeAsync(unrequestedPhone)).IsSuccess);
+            await db.SmsConfirmations
+                .Where(x => x.Phone == unrequestedPhone)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.ExpiresAt, DateTime.UtcNow.AddMinutes(-5)));
+
+            var regExpired = await auth.RegisterAsync(new RegisterProfileCommand(
+                unrequestedPhone, AuthService.DemoSmsCode, "Просроченный SMS", new DateOnly(1995, 1, 1),
+                "Узбекистан", "AA", "1112223", false, false, false, false, entry, stayAddress));
+            Assert.False(regExpired.IsSuccess);
+            Assert.Equal("VALIDATION", regExpired.ErrorCode);
+
+            // Requesting a fresh SMS code succeeds with 123456, future BirthDate fails without burning the code, and immediate reuse fails.
+            Assert.True((await auth.RequestSmsCodeAsync(unrequestedPhone)).IsSuccess);
+            var futureBirth = await auth.RegisterAsync(new RegisterProfileCommand(
+                unrequestedPhone, AuthService.DemoSmsCode, "Будущее ДР", today.AddDays(1),
+                "Узбекистан", "AA", "1112223", false, false, false, false, entry, stayAddress));
+            Assert.False(futureBirth.IsSuccess);
+            Assert.Equal("VALIDATION", futureBirth.ErrorCode);
+
+            var regOk = await auth.RegisterAsync(new RegisterProfileCommand(
+                unrequestedPhone, AuthService.DemoSmsCode, "Свежий SMS", new DateOnly(1995, 1, 1),
+                "Узбекистан", "AA", "1112223", false, false, false, false, entry, stayAddress));
+            Assert.True(regOk.IsSuccess, regOk.ErrorMessage);
+            var loginReuse = await auth.LoginAsync(unrequestedPhone, AuthService.DemoSmsCode);
+            Assert.False(loginReuse.IsSuccess);
+            Assert.Equal("UNAUTHORIZED", loginReuse.ErrorCode);
+
+            // Atomic SMS confirmation prevents concurrent replay of the same code.
+            Assert.True((await auth.RequestSmsCodeAsync(unrequestedPhone)).IsSuccess);
+            var staleSms1 = (await repo.GetLatestSmsForPhoneAsync(unrequestedPhone))!;
+            var staleSms2 = (await repo.GetLatestSmsForPhoneAsync(unrequestedPhone))!;
+            Assert.True(staleSms1.Verify(AuthService.DemoSmsCode, DateTime.UtcNow));
+            Assert.True(staleSms2.Verify(AuthService.DemoSmsCode, DateTime.UtcNow));
+            Assert.True(await repo.TryConfirmSmsAsync(staleSms1));
+            Assert.False(await repo.TryConfirmSmsAsync(staleSms2));
+
+            // Failed atomic registration (duplicate phone) rolls back without consuming the fresh SMS code.
+            Assert.True((await auth.RequestSmsCodeAsync(unrequestedPhone)).IsSuccess);
+            var freshSms = (await repo.GetLatestSmsForPhoneAsync(unrequestedPhone))!;
+            Assert.True(freshSms.Verify(AuthService.DemoSmsCode, DateTime.UtcNow));
+            var duplicateReg = await repo.RegisterUserWithSmsAtomicallyAsync(new User
+            {
+                Phone = unrequestedPhone,
+                Role = Role.APPLICANT,
+                FullName = "Дубликат",
+                BirthDate = new DateOnly(1995, 1, 1),
+                Citizenship = "Узбекистан",
+                PassportSeries = "AA",
+                PassportNumber = "1112223",
+                EntryDate = entry,
+                StayAddress = stayAddress,
+                RegisteredAt = DateTime.UtcNow
+            }, freshSms);
+            Assert.False(duplicateReg.IsSuccess);
+            Assert.True(duplicateReg.IsConflict);
+            var stillUnconfirmed = await repo.GetLatestSmsForPhoneAsync(unrequestedPhone);
+            Assert.False(stillUnconfirmed!.IsConfirmed);
 
             // Attaching a new document alone (without changing fields) succeeds and records an accurate history message.
             var docOnlyCmd = new SubmitRevisionCommand(

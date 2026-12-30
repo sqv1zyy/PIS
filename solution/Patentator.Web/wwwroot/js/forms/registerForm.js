@@ -6,7 +6,7 @@ export function renderRegisterView(root, form, onAuthenticated) {
     <div class="auth-wrap">
       <div class="card">
         <h1>Регистрация заявителя</h1>
-        <p class="muted">Все проверки гражданства, льгот и сроков выполняются сервером после сохранения профиля.</p>
+        <p class="muted">Сначала нажмите «Запросить SMS-код» (учебный код: <code>123456</code>). Все проверки гражданства, льгот и сроков выполняются сервером после сохранения профиля.</p>
         <form id="register-form">
           <div class="form-grid">
             <div class="field">

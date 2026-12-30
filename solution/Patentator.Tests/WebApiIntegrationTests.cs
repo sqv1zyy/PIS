@@ -67,6 +67,8 @@ public class WebApiIntegrationTests
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonClient.PostAsync($"/api/bank/sessions/{txId}/completion", null)).StatusCode);
 
         // Register a second applicant and verify they cannot view or complete someone else's bank session -> 403 Forbidden.
+        var sms2Resp = await anonClient.PostAsJsonAsync("/api/sms-confirmations", new { phone = "+79998887755" });
+        Assert.Equal(HttpStatusCode.Created, sms2Resp.StatusCode);
         var reg2Resp = await anonClient.PostAsJsonAsync("/api/users", new
         {
             phone = "+79998887755",
@@ -152,6 +154,8 @@ public class WebApiIntegrationTests
 
         // 5. Strict boolean checks on pickup and typo endpoints -> 400 Bad Request for string "false" or missing fields.
         using var officerClient = factory.CreateClient();
+        var officerSmsResp = await officerClient.PostAsJsonAsync("/api/sms-confirmations", new { phone = "+79001110001" });
+        Assert.Equal(HttpStatusCode.Created, officerSmsResp.StatusCode);
         var loginResp = await officerClient.PostAsJsonAsync("/api/sessions", new { phone = "+79001110001", sms_code = "123456" });
         Assert.Equal(HttpStatusCode.Created, loginResp.StatusCode);
         var officerToken = (await loginResp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("session_token").GetString()!;
@@ -189,6 +193,8 @@ public class WebApiIntegrationTests
         using var client = factory.CreateClient();
 
         var entryDate = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-2).ToString("yyyy-MM-dd");
+        var smsResp = await client.PostAsJsonAsync("/api/sms-confirmations", new { phone = "+79990009988" });
+        Assert.Equal(HttpStatusCode.Created, smsResp.StatusCode);
         var regResp = await client.PostAsJsonAsync("/api/users", new
         {
             phone = "+79990009988",

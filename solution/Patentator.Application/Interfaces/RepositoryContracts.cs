@@ -20,6 +20,8 @@ public interface IPatentRepository
     Task<User> SaveUserAsync(User user, CancellationToken ct = default);
 
     Task<SmsConfirmation> SaveSmsConfirmationAsync(SmsConfirmation sms, CancellationToken ct = default);
+    Task<bool> TryConfirmSmsAsync(SmsConfirmation sms, CancellationToken ct = default);
+    Task<SaveResult> RegisterUserWithSmsAtomicallyAsync(User user, SmsConfirmation sms, CancellationToken ct = default);
     Task<SmsConfirmation?> GetLatestSmsForPhoneAsync(string phone, CancellationToken ct = default);
 
     Task SaveSessionAsync(Session session, CancellationToken ct = default);

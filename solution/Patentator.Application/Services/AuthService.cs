@@ -63,7 +63,13 @@ public class AuthService(IPatentRepository repo)
             return new AuthResult(false, ErrorMessage: "Пользователь с таким телефоном уже зарегистрирован.", ErrorCode: "CONFLICT");
         }
 
-        if (command.EntryDate > DateOnly.FromDateTime(DateTime.UtcNow))
+        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        if (command.BirthDate > today)
+        {
+            return new AuthResult(false, ErrorMessage: "Дата рождения не может быть в будущем.", ErrorCode: "VALIDATION");
+        }
+
+        if (command.EntryDate > today)
         {
             return new AuthResult(false, ErrorMessage: "Дата въезда не может быть в будущем.", ErrorCode: "VALIDATION");
         }
@@ -73,13 +79,14 @@ public class AuthService(IPatentRepository repo)
             return new AuthResult(false, ErrorMessage: "Заполните ФИО и гражданство.", ErrorCode: "VALIDATION");
         }
 
-        var sms = await VerifySmsAsync(phone, command.SmsCode, ct);
-        if (sms is null)
+        var now = DateTime.UtcNow;
+        var code = (command.SmsCode ?? string.Empty).Trim();
+        var sms = await repo.GetLatestSmsForPhoneAsync(phone, ct);
+        if (sms is null || !sms.Verify(code, now))
         {
-            return new AuthResult(false, ErrorMessage: "Неверный или просроченный SMS-код.", ErrorCode: "VALIDATION");
+            return new AuthResult(false, ErrorMessage: "Сначала запросите SMS-код. Код неверен, уже использован или просрочен.", ErrorCode: "VALIDATION");
         }
 
-        var now = DateTime.UtcNow;
         var user = new User
         {
             Phone = phone,
@@ -99,10 +106,16 @@ public class AuthService(IPatentRepository repo)
             RegisteredAt = now
         };
 
-        var saved = await repo.SaveUserAsync(user, ct);
-        sms.AttachToUser(saved.Id);
-        await repo.SaveSmsConfirmationAsync(sms, ct);
-        return await IssueSessionAsync(saved, ct);
+        var saveResult = await repo.RegisterUserWithSmsAtomicallyAsync(user, sms, ct);
+        if (!saveResult.IsSuccess)
+        {
+            return new AuthResult(
+                false,
+                ErrorMessage: saveResult.ErrorMessage,
+                ErrorCode: saveResult.IsConflict ? "CONFLICT" : "INTERNAL");
+        }
+
+        return await IssueSessionAsync(user, ct);
     }
 
     public async Task<AuthResult> LoginAsync(string phone, string smsCode, CancellationToken ct = default)
@@ -117,7 +130,7 @@ public class AuthService(IPatentRepository repo)
         var sms = await VerifySmsAsync(normalized, smsCode, ct);
         if (sms is null)
         {
-            return new AuthResult(false, ErrorMessage: "Неверный или просроченный SMS-код.", ErrorCode: "UNAUTHORIZED");
+            return new AuthResult(false, ErrorMessage: "Сначала запросите SMS-код. Код неверен, уже использован или просрочен.", ErrorCode: "UNAUTHORIZED");
         }
 
         if (!sms.UserId.HasValue)
@@ -189,28 +202,15 @@ public class AuthService(IPatentRepository repo)
     private async Task<SmsConfirmation?> VerifySmsAsync(string phone, string smsCode, CancellationToken ct)
     {
         var now = DateTime.UtcNow;
-        var code = smsCode.Trim();
+        var code = (smsCode ?? string.Empty).Trim();
         var latest = await repo.GetLatestSmsForPhoneAsync(phone, ct);
-        if (latest is not null && latest.Verify(code, now))
+        if (latest is null || !latest.Verify(code, now))
         {
-            return await repo.SaveSmsConfirmationAsync(latest, ct);
+            return null;
         }
 
-        if (string.Equals(code, DemoSmsCode, StringComparison.Ordinal))
-        {
-            var sms = new SmsConfirmation
-            {
-                Phone = phone,
-                Code = DemoSmsCode,
-                IsConfirmed = true,
-                CreatedAt = now,
-                ExpiresAt = now.AddMinutes(10),
-                ConfirmedAt = now
-            };
-            return await repo.SaveSmsConfirmationAsync(sms, ct);
-        }
-
-        return null;
+        var confirmed = await repo.TryConfirmSmsAsync(latest, ct);
+        return confirmed ? latest : null;
     }
 
     private async Task<AuthResult> IssueSessionAsync(User user, CancellationToken ct)

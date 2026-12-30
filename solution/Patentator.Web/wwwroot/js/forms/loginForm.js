@@ -5,7 +5,7 @@ export function renderLoginView(root, form, onAuthenticated) {
     <div class="auth-wrap">
       <div class="card">
         <h1>Вход в портал</h1>
-        <p class="muted">Вход заявителя или инспектора по номеру телефона и SMS-коду (учебный код: <code>123456</code>).</p>
+        <p class="muted">Сначала нажмите «Запросить SMS-код», затем войдите по номеру телефона и коду (учебный код: <code>123456</code>).</p>
         <form id="login-form">
           <div class="form-grid">
             <div class="field form-full">

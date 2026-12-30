@@ -158,6 +158,65 @@ public class PatentRepository(AppDbContext db) : IPatentRepository
         }
     }
 
+    public async Task<bool> TryConfirmSmsAsync(SmsConfirmation sms, CancellationToken ct = default)
+    {
+        var affected = await db.SmsConfirmations
+            .Where(x => x.Id == sms.Id && !x.IsConfirmed)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(x => x.UserId, sms.UserId)
+                .SetProperty(x => x.IsConfirmed, true)
+                .SetProperty(x => x.ConfirmedAt, sms.ConfirmedAt), ct);
+        return affected == 1;
+    }
+
+    public async Task<SaveResult> RegisterUserWithSmsAtomicallyAsync(
+        User user,
+        SmsConfirmation sms,
+        CancellationToken ct = default)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        try
+        {
+            db.Users.Add(user);
+            await db.SaveChangesAsync(ct);
+
+            var smsAffected = await db.SmsConfirmations
+                .Where(x => x.Id == sms.Id && !x.IsConfirmed)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(x => x.UserId, user.Id)
+                    .SetProperty(x => x.IsConfirmed, true)
+                    .SetProperty(x => x.ConfirmedAt, sms.ConfirmedAt), ct);
+
+            if (smsAffected != 1)
+            {
+                throw new InvalidOperationException("SMS-код уже использован или недоступен.");
+            }
+
+            sms.AttachToUser(user.Id);
+            await tx.CommitAsync(ct);
+            return new SaveResult(true);
+        }
+        catch (DbUpdateException ex) when (ex.InnerException?.Message.Contains("UNIQUE", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            await tx.RollbackAsync(ct);
+            return new SaveResult(false, ErrorMessage: "Пользователь с таким телефоном уже зарегистрирован.", IsConflict: true);
+        }
+        catch (InvalidOperationException ex)
+        {
+            await tx.RollbackAsync(ct);
+            return new SaveResult(false, ErrorMessage: ex.Message, IsConflict: true);
+        }
+        catch
+        {
+            await tx.RollbackAsync(ct);
+            throw;
+        }
+        finally
+        {
+            db.ChangeTracker.Clear();
+        }
+    }
+
     public Task<SmsConfirmation?> GetLatestSmsForPhoneAsync(string phone, CancellationToken ct = default) =>
         db.SmsConfirmations
             .AsNoTracking()
