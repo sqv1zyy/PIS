@@ -29,6 +29,12 @@ export async function renderOfficerDashboard(root, user, form) {
   const queue = queueRes.data || [];
   const typos = typosRes.ok ? typosRes.data : [];
   const docTypeLabels = buildDocTypeLabels(reqDocsRes.ok ? reqDocsRes.data : []);
+  const loadErrors = [];
+  if (!typosRes.ok) loadErrors.push("обращения об опечатках");
+  if (!reqDocsRes.ok) loadErrors.push("перечень типов документов");
+  if (loadErrors.length) {
+    form.showValidationErrors(`Не удалось загрузить: ${loadErrors.join(", ")}.`);
+  }
 
   const queueRows = queue.length
     ? queue
@@ -124,12 +130,14 @@ async function loadAndRenderCard(container, appId, docTypeLabels, form, reloadDa
 
   container.innerHTML = `
     <div class="card">
-      <h3>Карточка заявления #${a.id} <span class="badge badge-${escapeHtml(a.current_status).toLowerCase()}">${escapeHtml(translateStatus(a.current_status))}</span></h3>
+      <h3>Карточка заявления #${a.id} <span class="badge badge-${escapeHtml(a.current_status).toLowerCase()}">${escapeHtml(translateStatus(a.current_status))}</span> ${a.is_overdue ? '<span class="badge badge-overdue">Просрочка</span>' : ""}</h3>
       <div class="kv-grid">
         <div class="kv-box"><div class="kv-label">Заявитель</div><div class="kv-value">${escapeHtml(c.applicant_profile.full_name)}</div></div>
         <div class="kv-box"><div class="kv-label">Гражданство</div><div class="kv-value">${escapeHtml(c.applicant_profile.citizenship)}</div></div>
         <div class="kv-box"><div class="kv-label">Паспорт</div><div class="kv-value">${escapeHtml(a.passport_series)} ${escapeHtml(a.passport_number)}</div></div>
         <div class="kv-box"><div class="kv-label">Адрес пребывания</div><div class="kv-value">${escapeHtml(a.stay_address)}</div></div>
+        <div class="kv-box"><div class="kv-label">Дата въезда</div><div class="kv-value">${escapeHtml(formatDateRu(a.entry_date))}</div></div>
+        <div class="kv-box"><div class="kv-label">Крайний срок подачи</div><div class="kv-value">${escapeHtml(formatDateRu(a.submission_deadline))}</div></div>
         <div class="kv-box"><div class="kv-label">Платёж НДФЛ</div><div class="kv-value">${escapeHtml(c.payment.receipt_number)} (${escapeHtml(c.payment.amount)} ₽)</div></div>
       </div>
       <h4>Приложенные документы</h4>

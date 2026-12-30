@@ -297,6 +297,31 @@ public class PatentApplication
         };
     }
 
+    public bool HasRevisionChanges(SubmitRevisionCommand command)
+    {
+        var (hasDataChanges, hasNewDocuments) = GetRevisionChanges(command);
+        return hasDataChanges || hasNewDocuments;
+    }
+
+    private static List<NewDocument> GetValidRevisionDocuments(SubmitRevisionCommand command) =>
+        (command.NewDocuments ?? [])
+            .Where(doc => !string.IsNullOrWhiteSpace(doc.FileName) && doc.Content.Length > 0)
+            .ToList();
+
+    private (bool HasDataChanges, bool HasNewDocuments) GetRevisionChanges(SubmitRevisionCommand command)
+    {
+        var hasDataChanges =
+            DivisionId != command.UpdatedDivisionId ||
+            EntryDate != command.UpdatedEntryDate ||
+            !string.Equals((StayAddress ?? string.Empty).Trim(), (command.UpdatedStayAddress ?? string.Empty).Trim(), StringComparison.Ordinal) ||
+            !string.Equals((PassportSeries ?? string.Empty).Trim(), (command.UpdatedPassportSeries ?? string.Empty).Trim(), StringComparison.Ordinal) ||
+            !string.Equals((PassportNumber ?? string.Empty).Trim(), (command.UpdatedPassportNumber ?? string.Empty).Trim(), StringComparison.Ordinal);
+
+        var hasNewDocuments = GetValidRevisionDocuments(command).Count > 0;
+
+        return (hasDataChanges, hasNewDocuments);
+    }
+
     public ChangeBundle ResubmitWithRevision(
         RevisionRequest revisionRequest,
         SubmitRevisionCommand command,
@@ -309,15 +334,25 @@ public class PatentApplication
             throw new InvalidOperationException("Повторная подача доступна только для заявлений в статусе NEEDS_REVISION.");
         }
 
+        var validDocs = GetValidRevisionDocuments(command);
+        var (hasDataChanges, hasNewDocuments) = GetRevisionChanges(command);
+        var defaultNote = (hasDataChanges, hasNewDocuments) switch
+        {
+            (true, true) => "Обновлены анкетные данные и приложены исправленные документы.",
+            (true, false) => "Обновлены анкетные данные.",
+            (false, true) => "Приложены исправленные документы.",
+            _ => throw new InvalidOperationException("Внесите изменения в анкету или приложите новые документы перед повторной отправкой.")
+        };
+
         var prev = CurrentStatus;
         OfficerId = null;
         DivisionId = division.Id;
         DivisionType = division.DivisionType;
         DivisionAddress = division.Address;
         EntryDate = command.UpdatedEntryDate;
-        StayAddress = command.UpdatedStayAddress.Trim();
-        PassportSeries = command.UpdatedPassportSeries.Trim();
-        PassportNumber = command.UpdatedPassportNumber.Trim();
+        StayAddress = (command.UpdatedStayAddress ?? string.Empty).Trim();
+        PassportSeries = (command.UpdatedPassportSeries ?? string.Empty).Trim();
+        PassportNumber = (command.UpdatedPassportNumber ?? string.Empty).Trim();
         SubmissionDeadline = deadlineInfo.DueDate;
         IsOverdue = deadlineInfo.IsOverdue;
         DecisionComment = string.Empty;
@@ -326,7 +361,7 @@ public class PatentApplication
 
         revisionRequest.MarkResolved(now);
 
-        var docs = (command.NewDocuments ?? []).Select(doc => new ApplicationDocument
+        var docs = validDocs.Select(doc => new ApplicationDocument
         {
             ApplicationId = Id,
             RevisionRequestId = revisionRequest.Id,
@@ -339,7 +374,7 @@ public class PatentApplication
         }).ToList();
 
         var note = string.IsNullOrWhiteSpace(command.ApplicantComment)
-            ? "Обновлены анкетные данные и приложены исправленные документы."
+            ? defaultNote
             : command.ApplicantComment.Trim();
 
         return new ChangeBundle

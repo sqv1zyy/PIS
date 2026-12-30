@@ -363,7 +363,7 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
         var policy = new PatentRulesPolicy(config);
         var validator = new ApplicationValidator(config);
 
-        var validation = validator.ValidateRevision(command, division, today, referenceDate);
+        var validation = validator.ValidateRevision(command, division, today, referenceDate, app);
         if (!validation.IsValid)
         {
             return new SubmitResult(false, ErrorMessage: string.Join("; ", validation.FieldErrors), ErrorCode: "VALIDATION");
@@ -533,6 +533,11 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
             !DateOnly.TryParseExact(expected, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
         {
             return new TypoResult(false, Message: "Неверный формат даты (ожидается ГГГГ-ММ-ДД).", ErrorCode: "VALIDATION");
+        }
+
+        if (string.Equals(expected, currentValue.Trim(), StringComparison.Ordinal))
+        {
+            return new TypoResult(false, Message: "Ожидаемое значение совпадает с текущим значением в патенте.", ErrorCode: "VALIDATION");
         }
 
         var req = new TypoCorrectionRequest

@@ -116,7 +116,8 @@ public class ApplicationValidator(PatentRulesConfig config)
         SubmitRevisionCommand command,
         Division division,
         DateOnly? currentDate = null,
-        DateOnly? referenceDate = null)
+        DateOnly? referenceDate = null,
+        PatentApplication? currentApplication = null)
     {
         var today = currentDate ?? DateOnly.FromDateTime(DateTime.UtcNow);
         var errors = new List<string>();
@@ -156,6 +157,11 @@ public class ApplicationValidator(PatentRulesConfig config)
                     break;
                 }
             }
+        }
+
+        if (currentApplication is not null && !currentApplication.HasRevisionChanges(command))
+        {
+            errors.Add("Внесите изменения в анкету или приложите новые документы перед повторной отправкой.");
         }
 
         return new ValidationResult(errors.Count == 0, errors);

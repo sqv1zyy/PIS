@@ -228,6 +228,12 @@ public class PatentWorkflowTests
             Assert.True((await officerService.RecordPatentPickupAsync(officer2Id, patentId, true, false)).IsSuccess);
             Assert.False((await officerService.RecordPatentPickupAsync(officer2Id, patentId, true, true)).IsSuccess);
 
+            // Reporting a typo with the same value as currently stored on the patent must be rejected.
+            var sameTypo = await appService.ReportTypoAsync(applicantId, new ReportTypoCommand(
+                patentId, "full_name", " Рахимов Алишер Бахтиерович ", "Без изменений"));
+            Assert.False(sameTypo.IsSuccess);
+            Assert.Equal("VALIDATION", sameTypo.ErrorCode);
+
             var typo = await appService.ReportTypoAsync(applicantId, new ReportTypoCommand(
                 patentId, "full_name", "Рахимов Алишер Бахтиерович (испр.)", "Опечатка"));
             Assert.True(typo.IsSuccess);
@@ -484,6 +490,114 @@ public class PatentWorkflowTests
             var finalPatent = await repo.GetPatentByIdAsync(patentId);
             Assert.Equal("Рахимов Алишер (обновл.)", finalPatent!.FullName);
             Assert.Equal("Таджикистан", finalPatent.Citizenship);
+        }
+        finally
+        {
+            await provider.DisposeAsync();
+            CleanupDb(dbPath);
+        }
+    }
+
+    [Fact]
+    public async Task Revision_RequiresActualChanges_And_WritesAccurateHistory()
+    {
+        var (provider, dbPath) = await CreateTestScopeAsync();
+        try
+        {
+            using var scope = provider.CreateScope();
+            var repo = scope.ServiceProvider.GetRequiredService<IPatentRepository>();
+            var gateway = scope.ServiceProvider.GetRequiredService<IPaymentGatewayClient>();
+            var auth = scope.ServiceProvider.GetRequiredService<AuthService>();
+            var appService = scope.ServiceProvider.GetRequiredService<PatentApplicationService>();
+            var officerService = scope.ServiceProvider.GetRequiredService<PatentOfficerService>();
+
+            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            var entry = today.AddDays(-5);
+            var applicantId = await RegisterApplicantAsync(auth, "+79996665544", entryDate: entry);
+            var officerId = await LoginOfficerAsync(auth, "+79001110001");
+            var paymentId = await PayNdflAsync(appService, gateway, repo, applicantId);
+
+            const string stayAddress = "г. Тюмень, Центральный район, ул. Ленина, д. 7";
+            var sub = await appService.SubmitAsync(applicantId, new SubmitApplicationCommand(
+                paymentId, 1, entry, stayAddress, "FA", "1122334", MakeFullDocuments()), today);
+            Assert.True(sub.IsSuccess, sub.ErrorMessage);
+            var appId = sub.ApplicationId!.Value;
+
+            Assert.True((await officerService.StartReviewAsync(officerId, appId)).IsSuccess);
+            Assert.True((await officerService.RequestRevisionAsync(officerId, appId, "Загрузите читаемый скан")).IsSuccess);
+
+            var openRev = await appService.GetOpenRevisionRequestAsync(applicantId, appId);
+            Assert.NotNull(openRev);
+            var historyBefore = await repo.GetHistoryByAppIdAsync(appId);
+
+            // Unchanged fields (even with whitespace padding and applicant comment) and no documents must be rejected.
+            var unchangedCmd = new SubmitRevisionCommand(
+                appId, openRev!.Id, 1, entry, $"  {stayAddress}  ", " FA ", "1122334 ", "Просто комментарий", []);
+            var unchangedResult = await appService.SubmitRevisionAsync(applicantId, unchangedCmd, today);
+            Assert.False(unchangedResult.IsSuccess);
+            Assert.Equal("VALIDATION", unchangedResult.ErrorCode);
+
+            var stillOpenApp = await repo.GetByIdAsync(appId);
+            var stillOpenRev = await appService.GetOpenRevisionRequestAsync(applicantId, appId);
+            var historyAfterReject = await repo.GetHistoryByAppIdAsync(appId);
+            Assert.Equal(ApplicationStatus.NEEDS_REVISION, stillOpenApp!.CurrentStatus);
+            Assert.NotNull(stillOpenRev);
+            Assert.False(stillOpenRev!.IsResolved);
+            Assert.Equal(historyBefore.Count, historyAfterReject.Count);
+
+            // Direct domain call must also refuse to close an unchanged revision request.
+            var division = (await repo.FindDivisionByIdAsync(1))!;
+            Assert.Throws<InvalidOperationException>(() =>
+                stillOpenApp.ResubmitWithRevision(stillOpenRev, unchangedCmd, division, new DeadlineInfo(entry.AddDays(30), false), DateTime.UtcNow));
+            Assert.False(stillOpenRev.IsResolved);
+
+            // Direct domain call with a real field change filters out empty documents and handles null strings safely.
+            var inMemoryApp = new PatentApplication
+            {
+                Id = 999,
+                ApplicantId = applicantId,
+                DivisionId = 1,
+                EntryDate = entry,
+                StayAddress = stayAddress,
+                PassportSeries = "FA",
+                PassportNumber = "1122334",
+                CurrentStatus = ApplicationStatus.NEEDS_REVISION
+            };
+            var inMemoryRev = new RevisionRequest { Id = 999, ApplicationId = 999 };
+            var filteredBundle = inMemoryApp.ResubmitWithRevision(
+                inMemoryRev,
+                new SubmitRevisionCommand(999, 999, 1, entry, stayAddress, "FB", null!, "", [new(DocumentType.MIGRATION_CARD, "empty.pdf", [])]),
+                division,
+                new DeadlineInfo(entry.AddDays(30), false),
+                DateTime.UtcNow);
+            Assert.Empty(filteredBundle.Documents);
+            Assert.Equal(string.Empty, filteredBundle.Application.PassportNumber);
+            Assert.Equal("Повторная подача после доработки: Обновлены анкетные данные.", filteredBundle.HistoryRecord!.Comment);
+
+            // Attaching a new document alone (without changing fields) succeeds and records an accurate history message.
+            var docOnlyCmd = new SubmitRevisionCommand(
+                appId, openRev.Id, 1, entry, stayAddress, "FA", "1122334", "",
+                [new(DocumentType.PASSPORT_TRANSLATION, "passport_clear.pdf", "clear-scan"u8.ToArray())]);
+            var docOnlyResult = await appService.SubmitRevisionAsync(applicantId, docOnlyCmd, today);
+            Assert.True(docOnlyResult.IsSuccess, docOnlyResult.ErrorMessage);
+
+            var historyAfterDocOnly = await repo.GetHistoryByAppIdAsync(appId);
+            Assert.Equal(historyBefore.Count + 1, historyAfterDocOnly.Count);
+            Assert.Equal("Повторная подача после доработки: Приложены исправленные документы.", historyAfterDocOnly[^1].Comment);
+
+            // Changing form data alone (without new documents) succeeds and records an accurate history message.
+            Assert.True((await officerService.StartReviewAsync(officerId, appId)).IsSuccess);
+            Assert.True((await officerService.RequestRevisionAsync(officerId, appId, "Уточните серию паспорта")).IsSuccess);
+            var secondRev = await appService.GetOpenRevisionRequestAsync(applicantId, appId);
+            Assert.NotNull(secondRev);
+
+            var dataOnlyCmd = new SubmitRevisionCommand(
+                appId, secondRev!.Id, 1, entry, stayAddress, "FB", "1122334");
+            var dataOnlyResult = await appService.SubmitRevisionAsync(applicantId, dataOnlyCmd, today);
+            Assert.True(dataOnlyResult.IsSuccess, dataOnlyResult.ErrorMessage);
+
+            var historyAfterDataOnly = await repo.GetHistoryByAppIdAsync(appId);
+            Assert.Equal("Повторная подача после доработки: Обновлены анкетные данные.", historyAfterDataOnly[^1].Comment);
         }
         finally
         {

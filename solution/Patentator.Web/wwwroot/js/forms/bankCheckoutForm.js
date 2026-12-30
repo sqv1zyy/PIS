@@ -7,7 +7,17 @@ export async function renderBankCheckoutView(root, form, externalTxId, onDone) {
     return;
   }
   if (!res.ok) {
-    root.innerHTML = `<div class="card"><h1>Учебный платёжный шлюз</h1><p class="alert alert-error">${escapeHtml(extractApiError(res))}</p></div>`;
+    root.innerHTML = `
+      <div class="auth-wrap">
+        <div class="card">
+          <h1>Учебный платёжный шлюз</h1>
+          <p class="alert alert-error">${escapeHtml(extractApiError(res))}</p>
+          <div class="actions">
+            <a class="btn btn-secondary" href="/#/applicant">Вернуться в кабинет заявителя</a>
+          </div>
+        </div>
+      </div>
+    `;
     return;
   }
 
@@ -30,7 +40,7 @@ export async function renderBankCheckoutView(root, form, externalTxId, onDone) {
             : `<p class="muted">Сессия уже завершена (${escapeHtml(translateStatus(s.status, "payment"))}).</p>`
         }
         <div class="actions">
-          <a class="btn btn-secondary" href="#/applicant">Вернуться в кабинет заявителя</a>
+          <a class="btn btn-secondary" href="/#/applicant">Вернуться в кабинет заявителя</a>
         </div>
       </div>
     </div>

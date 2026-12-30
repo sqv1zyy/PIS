@@ -16,10 +16,9 @@ async function handleUnauthorized() {
   currentUser = null;
   clearOfficerViewState();
   renderNav(null);
-  if (window.location.pathname !== "/") {
-    window.history.replaceState(null, "", "/");
+  if (window.location.pathname !== "/" || window.location.hash !== "#/login") {
+    window.history.replaceState(null, "", "/#/login");
   }
-  window.location.hash = "#/login";
   renderLoginView(rootEl, appForm, route);
 }
 
@@ -34,7 +33,7 @@ function renderNav(user) {
     return;
   }
 
-  const roleHome = user.role === "OFFICER" ? "#/officer" : "#/applicant";
+  const roleHome = user.role === "OFFICER" ? "/#/officer" : "/#/applicant";
   const roleLabel = user.role === "OFFICER" ? "Кабинет инспектора" : "Кабинет заявителя";
   navEl.innerHTML = `
     <a href="${roleHome}">${roleLabel}</a>
@@ -46,7 +45,7 @@ function renderNav(user) {
     currentUser = null;
     clearOfficerViewState();
     appForm.clearFlash();
-    window.location.hash = "#/login";
+    window.history.pushState(null, "", "/#/login");
     await route();
   });
 }
@@ -69,25 +68,27 @@ async function navigate(target) {
 
 async function route() {
   const path = window.location.pathname;
+  const hash = window.location.hash || "";
   if (path.startsWith("/bank/pay/")) {
-    const user = await fetchMe();
-    if (!user) {
-      window.history.replaceState(null, "", "/");
-      window.location.hash = "#/login";
-      renderLoginView(rootEl, appForm, route);
+    if (hash && hash !== "#") {
+      window.history.replaceState(null, "", `/${hash}`);
+    } else {
+      const user = await fetchMe();
+      if (!user) {
+        window.history.replaceState(null, "", "/#/login");
+        renderLoginView(rootEl, appForm, route);
+        return;
+      }
+      const txId = decodeURIComponent(path.slice("/bank/pay/".length));
+      await renderBankCheckoutView(rootEl, appForm, txId, async () => {
+        window.history.pushState(null, "", "/#/applicant");
+        await route();
+      });
       return;
     }
-    const txId = decodeURIComponent(path.slice("/bank/pay/".length));
-    await renderBankCheckoutView(rootEl, appForm, txId, async () => {
-      window.history.pushState(null, "", "/");
-      window.location.hash = "#/applicant";
-      await route();
-    });
-    return;
   }
 
   const user = await fetchMe();
-  const hash = window.location.hash || "";
 
   if (!user) {
     clearOfficerViewState();

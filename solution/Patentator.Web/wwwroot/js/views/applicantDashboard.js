@@ -47,6 +47,13 @@ export async function renderApplicantDashboard(root, user, form, onNavigate) {
   const payments = paymentsRes.ok ? paymentsRes.data : [];
   const apps = appsRes.ok ? appsRes.data : [];
   const patents = patentsRes.ok ? patentsRes.data : [];
+  const loadErrors = [];
+  if (!paymentsRes.ok) loadErrors.push("платежи НДФЛ");
+  if (!appsRes.ok) loadErrors.push("заявления");
+  if (!patentsRes.ok) loadErrors.push("патенты");
+  if (loadErrors.length) {
+    form.showValidationErrors(`Не удалось загрузить: ${loadErrors.join(", ")}.`);
+  }
 
   const accessBanner = access.is_applicable
     ? `<div class="alert alert-success">
