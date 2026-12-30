@@ -1,15 +1,29 @@
 import { apiRequest } from "./apiClient.js";
 import { PatentApplicationForm } from "./patentApplicationForm.js";
-import { renderBankCheckoutView, renderLoginView, renderRegisterView } from "./authView.js";
-import { renderApplicantDashboard } from "./applicantView.js";
-import { clearOfficerViewState, renderOfficerDashboard } from "./officerView.js";
+import { renderLoginView } from "./forms/loginForm.js";
+import { renderRegisterView } from "./forms/registerForm.js";
+import { renderBankCheckoutView } from "./forms/bankCheckoutForm.js";
+import { renderApplicantDashboard } from "./views/applicantDashboard.js";
+import { clearOfficerViewState, renderOfficerDashboard } from "./views/officerDashboard.js";
 
 const navEl = document.getElementById("main-nav");
 const flashEl = document.getElementById("flash-region");
 const rootEl = document.getElementById("app-root");
-const appForm = new PatentApplicationForm(flashEl);
 
 let currentUser = null;
+
+async function handleUnauthorized() {
+  currentUser = null;
+  clearOfficerViewState();
+  renderNav(null);
+  if (window.location.pathname !== "/") {
+    window.history.replaceState(null, "", "/");
+  }
+  window.location.hash = "#/login";
+  renderLoginView(rootEl, appForm, route);
+}
+
+const appForm = new PatentApplicationForm(flashEl, handleUnauthorized);
 
 function renderNav(user) {
   if (!user) {
@@ -56,7 +70,13 @@ async function navigate(target) {
 async function route() {
   const path = window.location.pathname;
   if (path.startsWith("/bank/pay/")) {
-    await fetchMe();
+    const user = await fetchMe();
+    if (!user) {
+      window.history.replaceState(null, "", "/");
+      window.location.hash = "#/login";
+      renderLoginView(rootEl, appForm, route);
+      return;
+    }
     const txId = decodeURIComponent(path.slice("/bank/pay/".length));
     await renderBankCheckoutView(rootEl, appForm, txId, async () => {
       window.history.pushState(null, "", "/");

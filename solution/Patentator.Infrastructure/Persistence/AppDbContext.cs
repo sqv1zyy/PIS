@@ -143,10 +143,18 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             e.HasIndex(x => x.ExternalTxId)
                 .IsUnique()
                 .HasFilter("\"external_tx_id\" != ''");
+            e.HasIndex(x => x.ActiveApplicationId)
+                .IsUnique()
+                .HasFilter("\"active_application_id\" IS NOT NULL");
 
             e.HasOne<User>()
                 .WithMany()
                 .HasForeignKey(x => x.ApplicantId)
+                .OnDelete(DeleteBehavior.Restrict);
+            e.HasOne<PatentApplication>()
+                .WithMany()
+                .HasForeignKey(x => x.ActiveApplicationId)
+                .IsRequired(false)
                 .OnDelete(DeleteBehavior.Restrict);
         });
 
@@ -390,7 +398,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
                 Address = "г. Тюмень, ул. Республики, д. 55",
                 ServicedTerritory = "Тюмень, Центральный, Калининский, Ленинский, Восточный",
                 ServicedCities = "Тюмень",
-                ServicedDistricts = "Центральный, Калининский, Ленинский, Восточный",
+                ServicedDistricts = "Тюмень:Центральный, Тюмень:Калининский, Тюмень:Ленинский, Тюмень:Восточный",
                 PatentSeries = "72",
                 PatentTerritory = "Тюменская область"
             },
@@ -402,7 +410,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
                 Address = "г. Тюмень, ул. 50 лет Октября, д. 63",
                 ServicedTerritory = "Тюмень, Тюменская область, Тобольск, Ишим, Ялуторовск",
                 ServicedCities = "Тюмень, Тобольск, Ишим, Ялуторовск",
-                ServicedDistricts = "Центральный, Калининский, Ленинский, Восточный",
+                ServicedDistricts = "Тюмень:Центральный, Тюмень:Калининский, Тюмень:Ленинский, Тюмень:Восточный",
                 PatentSeries = "72",
                 PatentTerritory = "Тюменская область"
             });

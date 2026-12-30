@@ -11,8 +11,9 @@ using Patentator.Infrastructure.Persistence.Records;
 
 namespace Patentator.Infrastructure.Repositories;
 
-public class PaymentGatewayClient(AppDbContext db) : IPaymentGatewayClient
+public class PaymentGatewayClient(AppDbContext db, BankGatewayOptions? options = null) : IPaymentGatewayClient
 {
+    private readonly BankGatewayOptions _options = options ?? new BankGatewayOptions();
     public async Task<PaymentSessionInfo> CreatePaymentSessionAsync(
         int paymentId,
         decimal amount,
@@ -51,20 +52,32 @@ public class PaymentGatewayClient(AppDbContext db) : IPaymentGatewayClient
         return new PaymentSessionInfo(externalTxId, $"/bank/pay/{externalTxId}");
     }
 
-    public async Task<bool> CompleteSessionAsync(
+    public async Task<BankCompletionResult> ProcessSessionAsync(
         string externalTxId,
-        bool approved,
+        int applicantId,
         CancellationToken ct = default)
     {
         var row = await db.GatewayPayments
             .AsNoTracking()
             .FirstOrDefaultAsync(x => x.ExternalTxId == externalTxId, ct);
 
-        if (row is null || row.Status != PaymentStatus.PENDING)
+        if (row is null)
         {
-            return false;
+            return new BankCompletionResult(BankCompletionStatus.NotFound);
         }
 
+        if (row.ApplicantId != applicantId)
+        {
+            return new BankCompletionResult(BankCompletionStatus.Forbidden);
+        }
+
+        if (row.Status != PaymentStatus.PENDING)
+        {
+            return new BankCompletionResult(BankCompletionStatus.AlreadyCompleted);
+        }
+
+        // Bank decision is computed strictly on the server inside the gateway simulation.
+        var approved = _options.Mode == BankSimulationMode.Approve && row.Amount > 0 && row.PaymentId > 0;
         var now = DateTime.UtcNow;
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         try
@@ -84,7 +97,9 @@ public class PaymentGatewayClient(AppDbContext db) : IPaymentGatewayClient
                 var receiptBytes = Encoding.UTF8.GetBytes(receiptText);
 
                 affected = await db.GatewayPayments
-                    .Where(x => x.ExternalTxId == externalTxId && x.Status == PaymentStatus.PENDING)
+                    .Where(x => x.ExternalTxId == externalTxId &&
+                                x.ApplicantId == applicantId &&
+                                x.Status == PaymentStatus.PENDING)
                     .ExecuteUpdateAsync(s => s
                         .SetProperty(x => x.Status, PaymentStatus.CONFIRMED)
                         .SetProperty(x => x.ReceiptNumber, receiptNumber)
@@ -94,14 +109,22 @@ public class PaymentGatewayClient(AppDbContext db) : IPaymentGatewayClient
             else
             {
                 affected = await db.GatewayPayments
-                    .Where(x => x.ExternalTxId == externalTxId && x.Status == PaymentStatus.PENDING)
+                    .Where(x => x.ExternalTxId == externalTxId &&
+                                x.ApplicantId == applicantId &&
+                                x.Status == PaymentStatus.PENDING)
                     .ExecuteUpdateAsync(s => s
                         .SetProperty(x => x.Status, PaymentStatus.FAILED)
                         .SetProperty(x => x.PaidAt, now), ct);
             }
 
             await tx.CommitAsync(ct);
-            return affected == 1;
+            if (affected != 1)
+            {
+                return new BankCompletionResult(BankCompletionStatus.AlreadyCompleted);
+            }
+
+            var updated = await GetSessionInfoAsync(externalTxId, ct);
+            return new BankCompletionResult(BankCompletionStatus.Completed, updated);
         }
         catch
         {
@@ -130,7 +153,8 @@ public class PaymentGatewayClient(AppDbContext db) : IPaymentGatewayClient
             row.Amount,
             row.Status,
             row.ReceiptNumber,
-            row.PaidAt);
+            row.PaidAt,
+            row.Status == PaymentStatus.PENDING);
     }
 
     public async Task<GatewayReceiptResult> FetchReceiptAsync(

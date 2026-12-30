@@ -91,6 +91,7 @@ classDiagram
         -bool isConfirmed
         -datetime createdAt
         -datetime expiresAt
+        -datetime confirmedAt
         +verify(code) bool
         +attachToUser(userId) void
     }
@@ -295,6 +296,7 @@ classDiagram
 
     class PatentRulesPolicy {
         +checkEligibility(profile) EligibilityResult
+        +calculateNdflAmount(paidMonthsCount) decimal
         +calculateDeadline(entryDate, referenceDate) DeadlineInfo
         +calculatePatentPickupDeadline(entryDate) date
     }
@@ -327,7 +329,7 @@ classDiagram
         +getApplicationsByApplicantId(applicantId) PatentApplication[]
         +getDocumentsByAppId(appId) ApplicationDocument[]
         +getDocumentById(docId) ApplicationDocument
-        +updateDocumentVerification(doc) bool
+        +updateDocumentVerificationIfAssigned(doc, appId, officerId) bool
         +getHistoryByAppId(appId) StatusHistory[]
         +getRevisionRequestsByAppId(appId) RevisionRequest[]
         +findOpenRevisionRequestByAppId(appId) RevisionRequest
@@ -362,7 +364,6 @@ classDiagram
     }
 
     class InitiateNdflPaymentCommand {
-        +decimal amount
         +int paidMonthsCount
     }
 
@@ -537,8 +538,10 @@ classDiagram
     User "1" -- "0..*" NdflPayment : pays
     User "1" -- "0..*" PatentApplication : submits
     User "0..1" -- "0..*" PatentApplication : reviews
+    User "1" -- "0..*" RevisionRequest : requests
     User "1" -- "0..*" StatusHistory : initiates
     User "1" -- "0..*" Patent : owns
+    User "1" -- "0..*" Patent : issues
     User "1" -- "0..*" TypoCorrectionRequest : reports
     User "0..1" -- "0..*" TypoCorrectionRequest : resolves
 
@@ -547,6 +550,7 @@ classDiagram
     PatentApplication "1" *-- "1..*" ApplicationDocument : contains
     PatentApplication "1" *-- "1..*" StatusHistory : tracks
     PatentApplication "1" *-- "0..*" RevisionRequest : requires
+    RevisionRequest "0..1" -- "0..*" ApplicationDocument : supplements
     PatentApplication "1" o-- "0..1" Patent : results in
     Patent "1" *-- "0..*" TypoCorrectionRequest : has
 
@@ -645,12 +649,12 @@ classDiagram
 ## 3. Ключевые сценарии и соответствие этапам 6.1–6.3
 
 ### 3.1. Пункт 6.1: Внесение аванса НДФЛ, получение банковской квитанции и переход к подаче
-1. Заявитель нажимает «Оплатить аванс НДФЛ» на форме `PatentApplicationForm`, указывая сумму и количество оплачиваемых месяцев (`InitiateNdflPaymentCommand`), и вызывает `PatentController.initiateNdflPayment(sessionToken, command)`.
+1. Заявитель нажимает «Оплатить аванс НДФЛ» на форме `PatentApplicationForm`, указывая количество оплачиваемых месяцев (`InitiateNdflPaymentCommand.paidMonthsCount`), и вызывает `PatentController.initiateNdflPayment(sessionToken, command)`.
 2. `AuthService.requireApplicant(sessionToken)` возвращает `applicantId` из проверенной сессии.
-3. `PatentApplicationService.initiateNdflPayment(applicantId, command)` загружает профиль заявителя, проверяет применимость услуги в `PatentRulesPolicy.checkEligibility(profile)` (допускаются только граждане Азербайджана, Таджикистана, Узбекистана, Молдовы и Украины; исключаются ВКС, члены их семей по признаку `User.isHqsFamily`, участники государственной программы переселения соотечественников, члены их семей по признаку `User.isResettlementFamily` и нецелевые гражданства) и валидирует параметры платежа в `ApplicationValidator.validatePaymentInitiation(command)`.
+3. `PatentApplicationService.initiateNdflPayment(applicantId, command)` загружает профиль заявителя, проверяет применимость услуги в `PatentRulesPolicy.checkEligibility(profile)` (допускаются только граждане Азербайджана, Таджикистана, Узбекистана, Молдовы и Украины; исключаются ВКС, члены их семей по признаку `User.isHqsFamily`, участники государственной программы переселения соотечественников, члены их семей по признаку `User.isResettlementFamily` и нецелевые гражданства), валидирует `paidMonthsCount` в `ApplicationValidator.validatePaymentInitiation(command)` и рассчитывает итоговую сумму авансового платежа строго на сервере через `PatentRulesPolicy.calculateNdflAmount(command.paidMonthsCount)` по тарифу из конфигурации БД.
 4. Присвоение `paymentId` и создание сессии оплаты выполняются в следующем порядке:
-   - сначала фабрика `NdflPayment.createPending(applicantId, command.amount, command.paidMonthsCount)` создаёт локальную запись в статусе `PENDING`, и `PatentRepository.saveNdflPayment(payment)` сохраняет её в БД, **присваивая новый `payment.id` (`paymentId`)**;
-   - затем сервис передаёт уже присвоенный `payment.id` в `PaymentGatewayClient.createPaymentSession(payment.id, command.amount, applicantId)`, получая от внешнего банка (`PaymentSystem` из `lab01`) `PaymentSessionInfo` (`externalTxId`, `paymentUrl`);
+   - сначала фабрика `NdflPayment.createPending(applicantId, calculatedAmount, command.paidMonthsCount)` создаёт локальную запись в статусе `PENDING`, и `PatentRepository.saveNdflPayment(payment)` сохраняет её в БД, **присваивая новый `payment.id` (`paymentId`)**;
+   - затем сервис передаёт уже присвоенный `payment.id` и рассчитанную сервером сумму `calculatedAmount` в `PaymentGatewayClient.createPaymentSession(payment.id, calculatedAmount, applicantId)`, получая от внешнего банка (`PaymentSystem` из `lab01`) `PaymentSessionInfo` (`externalTxId`, `paymentUrl`);
    - метод `payment.attachExternalTx(sessionInfo.externalTxId)` связывает внешний идентификатор операции `externalTxId` с сохранённым `payment.id`, и `PatentRepository.saveNdflPayment(payment)` фиксирует эту связку в БД. Сервис возвращает `PaymentInitiationResult` со ссылкой `paymentUrl` и `payment.id`.
 5. Заявитель переходит по `paymentUrl` на страницу банка и вносит авансовый платёж. Банк проводит операцию и формирует банковский документ об оплате.
 6. После возврата из банка (или по нажатию «Проверить оплату») `PatentApplicationForm` вызывает `PatentController.confirmNdflPayment(sessionToken, paymentId)` → `PatentApplicationService.confirmNdflPayment(applicantId, paymentId)`.
@@ -662,7 +666,7 @@ classDiagram
    - фабрика извлекает из переданного `division` идентификатор `division.id`, тип `division.divisionType` и адрес `division.address`, заполняя ими поля `divisionId`, `divisionType` и `divisionAddress` создаваемого `PatentApplication`, устанавливает статус `SUBMITTED`, а поле `officerId` оставляет пустым (`null` — кратность `0..1` со стороны проверяющего), отражая нахождение заявки в общей очереди подразделения `division.id`;
    - полученный ранее из `PatentRepository.findUsableNdflPayment(...)` объект `NdflPayment` сервис связывает с заявлением внутри открытой транзакции (`PatentRepository.beginTransaction()`): сначала `PatentApplicationService` вызывает `saveResult = PatentRepository.saveBundle(bundle)` (сохраняя заявку, документы и первую запись `StatusHistory` с `bundle.updatedPayment = null` и получая присвоенный БД `saveResult.applicationId`), затем обновляет доменный объект `ndflPayment.bindToApplication(saveResult.applicationId)` и выполняет в БД атомарную условную привязку `PatentRepository.tryBindPaymentToApplication(ndflPayment.id, saveResult.applicationId)`, которая обновляет строку платежа **только при `activeApplicationId IS NULL` (и `paymentStatus == CONFIRMED`)**. Если две одновременные подачи прошли предварительную проверку `findUsableNdflPayment` до транзакции, вторая транзакция при конфликте (когда `activeApplicationId` уже занят первой) получает `false` от `tryBindPaymentToApplication`, вызывает `PatentRepository.rollback()` — **сохранение второго заявления полностью откатывается**, а сервис возвращает ошибку занятости платежа; при `true` выполняется `PatentRepository.commit()`.
 3. Инспектор запрашивает очередь через `OfficerController.listPendingApplications(sessionToken)` **без передачи `division` в параметрах**. `PatentOfficerService.getPendingQueue(officerId)` загружает запись сотрудника (`findOfficerById(officerId)`), считывает закреплённый за ним `officer.divisionId` и запрашивает только заявки этого подразделения (`PatentRepository.getPendingQueueByDivision(officer.divisionId)`).
-4. Когда инспектор открывает заявку и запускает проверку (`OfficerController.startReview(sessionToken, appId)`), `PatentApplication.startReview(officerId)` заполняет `officerId` и переводит заявку из `SUBMITTED` в `UNDER_REVIEW`. Результат проверки отдельного документа инспектор передаёт через `OfficerController.setDocumentVerification(sessionToken, docId, isVerified)` → `PatentOfficerService.setDocumentVerification(officerId, docId, isVerified)`: сервис загружает документ `PatentRepository.getDocumentById(docId)`, проверяет принадлежность заявления подразделению инспектора, вызывает `ApplicationDocument.markVerified(isVerified)` и сохраняет отметку через `PatentRepository.updateDocumentVerification(doc)`.
+4. Когда инспектор открывает заявку и запускает проверку (`OfficerController.startReview(sessionToken, appId)`), `PatentApplication.startReview(officerId)` заполняет `officerId` и переводит заявку из `SUBMITTED` в `UNDER_REVIEW`. Результат проверки отдельного документа инспектор передаёт через `OfficerController.setDocumentVerification(sessionToken, docId, isVerified)` → `PatentOfficerService.setDocumentVerification(officerId, docId, isVerified)`: сервис загружает документ `PatentRepository.getDocumentById(docId)`, проверяет принадлежность заявления подразделению инспектора, статус `UNDER_REVIEW` и назначение `app.officerId == officerId`, вызывает `ApplicationDocument.markVerified(isVerified)` и сохраняет отметку атомарно через `PatentRepository.updateDocumentVerificationIfAssigned(doc, appId, officerId)`.
 
 ### 3.3. Повторное использование платежа НДФЛ после отказа и защита от дублей (целостность связей)
 - На диаграмме связь `NdflPayment "1" -- "0..*" PatentApplication : funds` разрешает одному платежу фигурировать в истории нескольких заявлений, при этом каждое заявление всегда сохраняет обязательную ссылку `ndflPaymentId`.
@@ -679,7 +683,7 @@ classDiagram
 - `PatentApplicationService.submitRevision(applicantId, command)` загружает заявление `app = PatentRepository.getById(command.applicationId)` (проверяя `app.applicantId == applicantId` и статус `NEEDS_REVISION`) и открытый запрос `revisionRequest = PatentRepository.findOpenRevisionRequestByAppId(command.applicationId)` (проверяя соответствие `revisionRequest.id == command.revisionRequestId`), валидирует команду через `ApplicationValidator.validateRevision(command)`, пересчитывает `DeadlineInfo` через `PatentRulesPolicy.calculateDeadline(command.updatedEntryDate, app.submittedAt)` (при исправлении даты въезда новый предельный срок `updatedEntryDate + 30 дней` сравнивается с датой первоначальной подачи `app.submittedAt`, а не с текущей датой доработки, поэтому поданное вовремя заявление не получит ложную отметку `isOverdue = true` после 30-го дня) и вызывает `app.resubmitWithRevision(revisionRequest, command, division, deadlineInfo)`. Доменный метод перезаписывает исправленные поля в `PatentApplication` (включая `divisionId`, `divisionType`, `divisionAddress` из переданного `division`), **очищает `officerId = null` при возврате в очередь (`SUBMITTED`), снимая назначение прежнего инспектора** (чтобы заявку, в том числе при смене подразделения, мог взять в работу сотрудник актуального `divisionId`), формирует новые `ApplicationDocument` (с `revisionRequestId = revisionRequest.id`), закрывает переданный `revisionRequest` вызовом `revisionRequest.markResolved()`, добавляет запись `StatusHistory` и возвращает `ChangeBundle`. Далее `PatentApplicationService` атомарно сохраняет весь `ChangeBundle` в транзакции через `PatentRepository.beginTransaction()`, `saveBundle(bundle)` и `commit()` (или `rollback()` при ошибке).
 
 ### 3.5. Пункт 6.3: Одобрение, просмотр патента, очная выдача (`recordPickup`) и исправление опечаток
-- При положительном решении `OfficerController.approveApplication(sessionToken, appId)` делегирует операцию в `PatentOfficerService.approve(officerId, appId)`. Сервис загружает заявление и профиль заявителя, вычисляет `pickupDeadline = PatentRulesPolicy.calculatePatentPickupDeadline(app.entryDate)` (`entryDate + 45 дней`), **создаёт экземпляр `Patent`** (с `pickedUpAt = null`, паспортными и анкетными данными) и передаёт его в `PatentApplication.approve(officerId, patent)`. Доменный метод `approve` проверяет статус и назначение инспектора, переводит заявление в `APPROVED`, включает переданный `patent` в `ChangeBundle.generatedPatent` и добавляет запись `StatusHistory`, а `PatentRepository.saveBundle(bundle)` сохраняет всё атомарно и возвращает `SaveResult` с присвоенным `patentId`.
+- При положительном решении `OfficerController.approveApplication(sessionToken, appId)` делегирует операцию в `PatentOfficerService.approve(officerId, appId)`. Сервис загружает заявление и профиль заявителя, вычисляет `pickupDeadline = PatentRulesPolicy.calculatePatentPickupDeadline(app.entryDate)` (`entryDate + 45 дней`), **создаёт экземпляр `Patent`** (с `pickedUpAt = null`, где `Patent.passportData` формируется из актуальных полей заявления `app.passportSeries` и `app.passportNumber`, а не из устаревших данных профиля `User`, чтобы исправления после доработки обязательно попали в патент; ФИО, дата рождения и гражданство берутся из `User`) и передаёт его в `PatentApplication.approve(officerId, patent)`. Доменный метод `approve` проверяет статус и назначение инспектора, переводит заявление в `APPROVED`, включает переданный `patent` в `ChangeBundle.generatedPatent` и добавляет запись `StatusHistory`, а `PatentRepository.saveBundle(bundle)` сохраняет всё атомарно и возвращает `SaveResult` с присвоенным `patentId`.
 - В карточке одобренного заявления `ApplicationCardView` (`PatentController.getApplicationCard(sessionToken, appId)`) поле `patentId` заполняется идентификатором созданного патента (через `PatentRepository.findPatentByApplicationId(appId)`), по которому заявитель открывает сведения о выданном патенте через **`PatentController.getPatentDetails(sessionToken, card.patentId)`**. Контроллер проверяет сессию через `AuthService.requireApplicant(sessionToken)`, загружает патент через `PatentRepository.getPatentById(patentId)`, проверяет принадлежность патента текущему заявителю (`patent.applicantId == applicantId`), загружает **список обращений об опечатках именно по этому патенту через `PatentRepository.getTyposByPatentId(patentId)`** (заполняя `PatentDetailsView.typoRequests`) и устанавливает `canReportTypo = true` (для владельца патента подача обращения об опечатке доступна при выявлении неточности в бланке).
 - **Очная выдача патента:** когда заявитель является в подразделение МВД за готовым бланком в пределах 45 дней от даты въезда, сотрудник открывает карточку одобренного заявления по номеру через `OfficerController.getApplicationCard(sessionToken, appId)` → `PatentOfficerService.getApplicationDetails(officerId, appId)` (с проверкой принадлежности заявления подразделению сотрудника; `ApplicationCardView.patentId` заполняется через `PatentRepository.findPatentByApplicationId(appId)`), предъявляет бланк для сверки персональных данных и фиксирует факт выдачи и результат сверки через **`OfficerController.recordPatentPickup(sessionToken, card.patentId, isVerifiedByApplicant, isDataCorrect)`** → `PatentOfficerService.recordPatentPickup(...)` → **`Patent.recordPickup(officerId, verified, isCorrect)`** (устанавливает `pickedUpAt`, `isVerifiedByApplicant`, `isDataCorrect`) и сохраняет изменения в `PatentRepository.savePatent(patent)`.
 - Если при проверке (в том числе после выдачи) обнаружена опечатка в ФИО, дате рождения или паспорте, заявитель подаёт `ReportTypoCommand` через `PatentController.reportTypo(sessionToken, command)`. Сотрудник подразделения получает список открытых обращений об опечатках своего подразделения через **`OfficerController.listOpenTypoRequests(sessionToken)`** → `PatentOfficerService.getOpenTypoRequests(officerId)` → `PatentRepository.getOpenTyposByDivision(officer.divisionId)` (получая идентификатор `typoId`), после чего через `OfficerController.resolveTypoRequest(sessionToken, typoId, isApproved, comment)` → `PatentOfficerService.resolveTypo(...)` загружает обращение через `PatentRepository.getTypoById(typoId)`, проверяет принадлежность подразделению сотрудника, вызывает `TypoCorrectionRequest.resolve(...)`, а при подтверждении применяет правку к бланку (`Patent.applyTypoCorrection(fieldName, expectedValue)`), сохраняя обращение и патент в транзакции (`beginTransaction()`, `saveTypoRequest`, `savePatent`, `commit()`).

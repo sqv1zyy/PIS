@@ -34,7 +34,7 @@ public class Patent
             throw new InvalidOperationException("Выдача возможна только после сверки данных заявителем.");
         }
 
-        IssuedOfficerId = officerId;
+        // Preserve IssuedOfficerId (approving officer); the handing-over officer is recorded in status_history.
         PickedUpAt = now;
         IsVerifiedByApplicant = true;
         IsDataCorrect = isCorrect;

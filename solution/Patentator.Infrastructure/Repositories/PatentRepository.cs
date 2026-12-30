@@ -108,6 +108,11 @@ public class PatentRepository(AppDbContext db) : IPatentRepository
             await tx.CommitAsync(ct);
             return user;
         }
+        catch (DbUpdateException ex) when (user.Id == 0 && ex.InnerException?.Message.Contains("UNIQUE", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            await tx.RollbackAsync(ct);
+            throw new Patentator.Application.Models.ConflictException("Пользователь с таким телефоном уже зарегистрирован.");
+        }
         catch
         {
             await tx.RollbackAsync(ct);
@@ -349,10 +354,19 @@ public class PatentRepository(AppDbContext db) : IPatentRepository
     public Task<ApplicationDocument?> GetDocumentByIdAsync(int docId, CancellationToken ct = default) =>
         db.ApplicationDocuments.AsNoTracking().FirstOrDefaultAsync(x => x.Id == docId, ct);
 
-    public async Task<bool> UpdateDocumentVerificationAsync(ApplicationDocument doc, CancellationToken ct = default)
+    public async Task<bool> UpdateDocumentVerificationIfAssignedAsync(
+        ApplicationDocument doc,
+        int appId,
+        int officerId,
+        CancellationToken ct = default)
     {
         var affected = await db.ApplicationDocuments
-            .Where(x => x.Id == doc.Id)
+            .Where(x => x.Id == doc.Id &&
+                        x.ApplicationId == appId &&
+                        db.PatentApplications.Any(a =>
+                            a.Id == appId &&
+                            a.CurrentStatus == ApplicationStatus.UNDER_REVIEW &&
+                            a.OfficerId == officerId))
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.IsVerified, doc.IsVerified), ct);
         return affected == 1;
     }
@@ -557,7 +571,6 @@ public class PatentRepository(AppDbContext db) : IPatentRepository
             var affected = await db.Patents
                 .Where(p => p.Id == patent.Id && p.PickedUpAt == null)
                 .ExecuteUpdateAsync(s => s
-                    .SetProperty(p => p.IssuedOfficerId, patent.IssuedOfficerId)
                     .SetProperty(p => p.PickedUpAt, patent.PickedUpAt)
                     .SetProperty(p => p.IsVerifiedByApplicant, patent.IsVerifiedByApplicant)
                     .SetProperty(p => p.IsDataCorrect, patent.IsDataCorrect), ct);

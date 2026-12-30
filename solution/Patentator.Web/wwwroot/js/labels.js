@@ -18,14 +18,6 @@ const TYPO_STATUS_LABELS = {
   REJECTED: "Отклонено",
 };
 
-const DOC_TYPE_LABELS = {
-  PASSPORT_TRANSLATION: "Нотариальный перевод паспорта",
-  MIGRATION_CARD: "Миграционная карта",
-  MEDICAL_CERTIFICATE: "Медицинская справка",
-  LANGUAGE_CERTIFICATE: "Сертификат о знании русского языка",
-  NDFL_RECEIPT: "Квитанция об уплате аванса НДФЛ",
-};
-
 const TYPO_FIELD_LABELS = {
   full_name: "ФИО",
   birth_date: "Дата рождения",
@@ -46,8 +38,18 @@ export function translateStatus(status, kind = "application") {
   );
 }
 
-export function translateDocType(docType) {
-  return DOC_TYPE_LABELS[docType] || docType || "";
+export function buildDocTypeLabels(requiredDocuments = []) {
+  const map = {};
+  for (const item of requiredDocuments || []) {
+    if (item && item.doc_type && item.label) {
+      map[item.doc_type] = item.label;
+    }
+  }
+  return map;
+}
+
+export function translateDocType(docType, docTypeLabels = {}) {
+  return docTypeLabels[docType] || docType || "";
 }
 
 export function translateTypoField(fieldName) {

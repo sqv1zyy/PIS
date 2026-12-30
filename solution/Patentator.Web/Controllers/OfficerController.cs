@@ -8,6 +8,7 @@ namespace Patentator.Web.Controllers;
 [ApiController]
 public class OfficerController(
     AuthService authService,
+    PatentApplicationService appService,
     PatentOfficerService officerService) : ControllerBase
 {
     [HttpGet("/api/officer/queue")]
@@ -34,9 +35,15 @@ public class OfficerController(
         }
 
         var card = await officerService.GetApplicationDetailsAsync(auth.UserId.Value, appId, ct);
-        return card is null
-            ? StatusCode(StatusCodes.Status403Forbidden, new { error = "Заявление не найдено в вашем подразделении." })
-            : Ok(card);
+        if (card is null)
+        {
+            var exists = await appService.ApplicationExistsAsync(appId, ct);
+            return exists
+                ? StatusCode(StatusCodes.Status403Forbidden, new { error = "Заявление относится к другому подразделению." })
+                : NotFound(new { error = "Заявление не найдено." });
+        }
+
+        return Ok(card);
     }
 
     [HttpPost("/api/applications/{appId:int}/reviews")]
@@ -55,7 +62,7 @@ public class OfficerController(
             : StatusCode(ApiControllerHelper.StatusCodeFromError(res.ErrorCode), res);
     }
 
-    [HttpPost("/api/documents/{docId:int}/verification")]
+    [HttpPut("/api/documents/{docId:int}/verification")]
     public async Task<IActionResult> SetDocumentVerification(
         int docId,
         [FromBody] DocumentVerificationDto dto,

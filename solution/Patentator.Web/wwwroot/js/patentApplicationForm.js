@@ -6,9 +6,21 @@ import { formatDateRu, translateStatus } from "./labels.js";
  * Никакой бизнес-валидации или расчётов на клиенте — только формирование команд и отправка на API.
  */
 export class PatentApplicationForm {
-  constructor(flashContainer) {
+  constructor(flashContainer, onUnauthorized = null) {
     this.flashContainer = flashContainer;
+    this.onUnauthorized = onUnauthorized;
     this.command = null;
+  }
+
+  async handleUnauthorized(res) {
+    if (res && res.status === 401) {
+      this.showValidationErrors(extractApiError(res, "Сеанс истек. Войдите снова."));
+      if (typeof this.onUnauthorized === "function") {
+        await this.onUnauthorized();
+      }
+      return true;
+    }
+    return false;
   }
 
   async initiateNdflPayment(paidMonthsCount) {
@@ -16,6 +28,7 @@ export class PatentApplicationForm {
       method: "POST",
       body: { paid_months_count: Number(paidMonthsCount) },
     });
+    if (await this.handleUnauthorized(res)) return res;
     if (!res.ok) {
       this.showValidationErrors(extractApiError(res, "Не удалось создать платёжную сессию."));
     }
@@ -26,6 +39,7 @@ export class PatentApplicationForm {
     const res = await apiRequest(`/api/applicant/payments/${paymentId}/confirmation`, {
       method: "POST",
     });
+    if (await this.handleUnauthorized(res)) return res;
     if (!res.ok) {
       this.showValidationErrors(extractApiError(res, "Платёж ещё не подтверждён банком."));
     } else {
@@ -35,7 +49,9 @@ export class PatentApplicationForm {
   }
 
   async loadRevisionRequest(appId) {
-    return apiRequest(`/api/applicant/applications/${appId}/revision-request`);
+    const res = await apiRequest(`/api/applicant/applications/${appId}/revision-request`);
+    await this.handleUnauthorized(res);
+    return res;
   }
 
   async submitApplication(command) {
@@ -44,6 +60,7 @@ export class PatentApplicationForm {
       method: "POST",
       body: command,
     });
+    if (await this.handleUnauthorized(res)) return res;
     if (res.ok) {
       const overdueNote = res.data.is_overdue ? " (зафиксировано нарушение срока подачи)" : "";
       this.showSubmissionResult(`Заявление #${res.data.application_id} подано. Срок: ${formatDateRu(res.data.due_date)}${overdueNote}.`);
@@ -59,6 +76,7 @@ export class PatentApplicationForm {
       method: "POST",
       body: command,
     });
+    if (await this.handleUnauthorized(res)) return res;
     if (res.ok) {
       this.showSubmissionResult(`Доработка по заявлению #${appId} отправлена. Новый статус: ${translateStatus(res.data.status)}.`);
     } else {

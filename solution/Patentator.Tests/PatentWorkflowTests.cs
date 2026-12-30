@@ -14,11 +14,14 @@ namespace Patentator.Tests;
 
 public class PatentWorkflowTests
 {
-    private static async Task<(ServiceProvider Provider, string DbPath)> CreateTestScopeAsync()
+    private static async Task<(ServiceProvider Provider, string DbPath)> CreateTestScopeAsync(
+        BankSimulationMode gatewayMode = BankSimulationMode.Approve)
     {
         var dbPath = Path.Combine(Path.GetTempPath(), $"patentator_unit_{Guid.NewGuid():N}.db");
         var services = new ServiceCollection();
-        services.AddPatentInfrastructure($"Data Source={dbPath}");
+        services.AddPatentInfrastructure(
+            $"Data Source={dbPath}",
+            new BankGatewayOptions { Mode = gatewayMode });
         services.AddPatentApplication();
 
         var provider = services.BuildServiceProvider();
@@ -100,7 +103,9 @@ public class PatentWorkflowTests
         var init = await appService.InitiateNdflPaymentAsync(applicantId, new InitiateNdflPaymentCommand(months));
         Assert.True(init.IsSuccess, init.ErrorMessage);
 
-        Assert.True(await gateway.CompleteSessionAsync(init.ExternalTxId, true));
+        var completion = await gateway.ProcessSessionAsync(init.ExternalTxId, applicantId);
+        Assert.Equal(BankCompletionStatus.Completed, completion.Status);
+        Assert.Equal(PaymentStatus.CONFIRMED, completion.Session!.Status);
         var confirm = await appService.ConfirmNdflPaymentAsync(applicantId, init.PaymentId!.Value);
         Assert.True(confirm.IsSuccess, confirm.ErrorMessage);
         Assert.Equal("CONFIRMED", confirm.PaymentStatus);
@@ -141,6 +146,12 @@ public class PatentWorkflowTests
             Assert.False(div1!.ServesAddress("Москва, Центральный район"));
             Assert.True(div1.ServesAddress("г. Тюмень, Центральный район, ул. Ленина, д. 1"));
 
+            // Division 2 serves Tobolsk even when address contains "район" (districts are scoped to Tyumen only).
+            var div2 = await repo.FindDivisionByIdAsync(2);
+            Assert.NotNull(div2);
+            Assert.True(div2!.ServesAddress("г. Тобольск, 7-й район, д. 10"));
+            Assert.False(div2.ServesAddress("г. Тюмень, Советский район, д. 1"));
+
             var badDiv = await appService.SubmitAsync(applicantId, new SubmitApplicationCommand(
                 paymentId, 1, entryDate, "г. Москва, Центральный район, д. 1", "FA", "1234567", MakeFullDocuments()), today);
             Assert.False(badDiv.IsSuccess);
@@ -164,11 +175,20 @@ public class PatentWorkflowTests
             Assert.False((await officerService.RejectAsync(officer2Id, appId, "Чужая заявка")).IsSuccess);
 
             var docs = await repo.GetDocumentsByAppIdAsync(appId);
+            // Another officer cannot verify documents of an application assigned to officer1.
+            var wrongOfficerDoc = await officerService.SetDocumentVerificationAsync(officer2Id, docs[0].Id, true);
+            Assert.False(wrongOfficerDoc.IsSuccess);
+            Assert.Equal("FORBIDDEN", wrongOfficerDoc.ErrorCode);
+
             Assert.True((await officerService.SetDocumentVerificationAsync(officer1Id, docs[0].Id, true)).IsSuccess);
             var updatedDoc = await repo.GetDocumentByIdAsync(docs[0].Id);
             Assert.True(updatedDoc!.IsVerified);
 
             Assert.True((await officerService.RequestRevisionAsync(officer1Id, appId, "Нужен перевод паспорта и адрес ПВС")).IsSuccess);
+            // Documents cannot be verified while application is in NEEDS_REVISION.
+            var revDocAttempt = await officerService.SetDocumentVerificationAsync(officer1Id, docs[0].Id, false);
+            Assert.False(revDocAttempt.IsSuccess);
+            Assert.Equal("CONFLICT", revDocAttempt.ErrorCode);
             var openRev = await appService.GetOpenRevisionRequestAsync(applicantId, appId);
             Assert.NotNull(openRev);
 
@@ -274,8 +294,14 @@ public class PatentWorkflowTests
             Assert.True((await officerService.RequestRevisionAsync(officerId, timelyId, "Уточнить паспорт")).IsSuccess);
             var openRev = await appService.GetOpenRevisionRequestAsync(timelyApplicant, timelyId);
             var lateCurrentDate = today.AddDays(40);
+            // Updated entry date after original SubmittedAt (even when <= currentDate) must be rejected.
+            var postSubmitEntryResult = await appService.SubmitRevisionAsync(timelyApplicant, new SubmitRevisionCommand(
+                timelyId, openRev!.Id, 1, today.AddDays(5), "г. Тюмень, ул. Ленина, д. 2", "FC", "3334445"), lateCurrentDate);
+            Assert.False(postSubmitEntryResult.IsSuccess);
+            Assert.Equal("VALIDATION", postSubmitEntryResult.ErrorCode);
+
             var revResult = await appService.SubmitRevisionAsync(timelyApplicant, new SubmitRevisionCommand(
-                timelyId, openRev!.Id, 1, timelyEntry, "г. Тюмень, ул. Ленина, д. 2", "FC", "3334445"), lateCurrentDate);
+                timelyId, openRev.Id, 1, timelyEntry, "г. Тюмень, ул. Ленина, д. 2", "FC", "3334445"), lateCurrentDate);
             Assert.True(revResult.IsSuccess, revResult.ErrorMessage);
             Assert.False(revResult.IsOverdue);
 
@@ -389,13 +415,32 @@ public class PatentWorkflowTests
             var applicantId = await RegisterApplicantAsync(auth, "+79993334455", entryDate: entry);
             var officerId = await LoginOfficerAsync(auth, "+79001110001");
 
-            // Gateway failure returns explicit PaymentStatus.FAILED.
-            var failedInit = await appService.InitiateNdflPaymentAsync(applicantId, new InitiateNdflPaymentCommand(1));
-            Assert.True(failedInit.IsSuccess);
-            Assert.True(await gateway.CompleteSessionAsync(failedInit.ExternalTxId, false));
-            var failedConfirm = await appService.ConfirmNdflPaymentAsync(applicantId, failedInit.PaymentId!.Value);
-            Assert.False(failedConfirm.IsSuccess);
-            Assert.Equal("FAILED", failedConfirm.PaymentStatus);
+            // Gateway failure returns explicit PaymentStatus.FAILED when bank simulation declines.
+            var (declineProvider, declineDbPath) = await CreateTestScopeAsync(BankSimulationMode.Decline);
+            try
+            {
+                using var declineScope = declineProvider.CreateScope();
+                var declineAuth = declineScope.ServiceProvider.GetRequiredService<AuthService>();
+                var declineAppService = declineScope.ServiceProvider.GetRequiredService<PatentApplicationService>();
+                var declineGateway = declineScope.ServiceProvider.GetRequiredService<IPaymentGatewayClient>();
+                var declineApplicantId = await RegisterApplicantAsync(declineAuth, "+79993334499", entryDate: entry);
+
+                var failedInit = await declineAppService.InitiateNdflPaymentAsync(declineApplicantId, new InitiateNdflPaymentCommand(1));
+                Assert.True(failedInit.IsSuccess);
+                var wrongOwner = await declineGateway.ProcessSessionAsync(failedInit.ExternalTxId, declineApplicantId + 999);
+                Assert.Equal(BankCompletionStatus.Forbidden, wrongOwner.Status);
+                var declined = await declineGateway.ProcessSessionAsync(failedInit.ExternalTxId, declineApplicantId);
+                Assert.Equal(BankCompletionStatus.Completed, declined.Status);
+                Assert.Equal(PaymentStatus.FAILED, declined.Session!.Status);
+                var failedConfirm = await declineAppService.ConfirmNdflPaymentAsync(declineApplicantId, failedInit.PaymentId!.Value);
+                Assert.False(failedConfirm.IsSuccess);
+                Assert.Equal("FAILED", failedConfirm.PaymentStatus);
+            }
+            finally
+            {
+                await declineProvider.DisposeAsync();
+                CleanupDb(declineDbPath);
+            }
 
             // Payment lock cannot be wiped by SaveNdflPaymentAsync with stale ActiveApplicationId = null.
             var paymentId = await PayNdflAsync(appService, gateway, repo, applicantId);

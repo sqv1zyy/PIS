@@ -28,6 +28,12 @@ public class PatentRulesPolicy(PatentRulesConfig config)
         return new DeadlineInfo(dueDate, referenceDate > dueDate);
     }
 
+    public DeadlineInfo CalculateDeadlineForUser(User profile, DateOnly referenceDate)
+    {
+        var dueDate = profile.EntryDate.AddDays(config.SubmissionDeadlineDays);
+        return new DeadlineInfo(dueDate, !profile.IsEntryWithin30Days(referenceDate, config));
+    }
+
     public DateOnly CalculatePatentPickupDeadline(DateOnly entryDate) =>
         entryDate.AddDays(config.PickupDeadlineDays);
 }
@@ -82,6 +88,11 @@ public class ApplicationValidator(PatentRulesConfig config)
             errors.Add("Укажите серию и номер паспорта.");
         }
 
+        if (command.Documents.Any(doc => string.IsNullOrWhiteSpace(doc.FileName) || doc.Content.Length == 0))
+        {
+            errors.Add("Загружаемые документы не должны быть пустыми.");
+        }
+
         var providedTypes = command.Documents
             .Where(doc => !string.IsNullOrWhiteSpace(doc.FileName) && doc.Content.Length > 0)
             .Select(doc => doc.DocType)
@@ -104,7 +115,8 @@ public class ApplicationValidator(PatentRulesConfig config)
     public ValidationResult ValidateRevision(
         SubmitRevisionCommand command,
         Division division,
-        DateOnly? currentDate = null)
+        DateOnly? currentDate = null,
+        DateOnly? referenceDate = null)
     {
         var today = currentDate ?? DateOnly.FromDateTime(DateTime.UtcNow);
         var errors = new List<string>();
@@ -112,6 +124,11 @@ public class ApplicationValidator(PatentRulesConfig config)
         if (command.UpdatedEntryDate > today)
         {
             errors.Add("Дата въезда в РФ не может быть в будущем.");
+        }
+
+        if (referenceDate.HasValue && command.UpdatedEntryDate > referenceDate.Value)
+        {
+            errors.Add("Дата въезда в РФ не может быть позже даты первоначальной подачи заявления.");
         }
 
         if (string.IsNullOrWhiteSpace(command.UpdatedStayAddress))

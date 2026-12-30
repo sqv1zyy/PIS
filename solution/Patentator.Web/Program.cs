@@ -20,7 +20,7 @@ builder.Services.AddPatentInfrastructure(sp =>
     var dbPath = Path.GetFullPath(Path.Combine(env.ContentRootPath, "..", "data", "patentator.db"));
     Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
     return $"Data Source={dbPath}";
-});
+}, sp => sp.GetRequiredService<IConfiguration>().GetSection("BankGateway").Get<BankGatewayOptions>() ?? new BankGatewayOptions());
 builder.Services.AddPatentApplication();
 
 builder.Services.AddControllers()
@@ -28,7 +28,7 @@ builder.Services.AddControllers()
     {
         options.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower;
         options.JsonSerializerOptions.DictionaryKeyPolicy = JsonNamingPolicy.SnakeCaseLower;
-        options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter());
+        options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter(allowIntegerValues: false));
     });
 
 var app = builder.Build();
@@ -56,6 +56,11 @@ app.Use(async (context, next) =>
         context.Response.StatusCode = StatusCodes.Status401Unauthorized;
         await context.Response.WriteAsJsonAsync(new { error = ex.Message });
     }
+    catch (ConflictException ex)
+    {
+        context.Response.StatusCode = StatusCodes.Status409Conflict;
+        await context.Response.WriteAsJsonAsync(new { error = ex.Message });
+    }
     catch (InvalidOperationException ex)
     {
         context.Response.StatusCode = StatusCodes.Status400BadRequest;
@@ -63,17 +68,41 @@ app.Use(async (context, next) =>
     }
     catch (Exception ex)
     {
+        app.Logger.LogError(ex, "Unhandled exception while processing {Method} {Path}", context.Request.Method, context.Request.Path);
         context.Response.StatusCode = StatusCodes.Status500InternalServerError;
-        await context.Response.WriteAsJsonAsync(new { error = ex.Message });
+        await context.Response.WriteAsJsonAsync(new { error = "Внутренняя ошибка сервера." });
     }
 });
 
 app.UseDefaultFiles();
 app.UseStaticFiles();
 
+app.Use(async (context, next) =>
+{
+    await next();
+    if (context.Response.HasStarted ||
+        context.Response.StatusCode != StatusCodes.Status404NotFound ||
+        context.GetEndpoint() is not null)
+    {
+        return;
+    }
+
+    if (context.Request.Path.StartsWithSegments("/api"))
+    {
+        await context.Response.WriteAsJsonAsync(new { error = "Ресурс API не найден." });
+        return;
+    }
+
+    if (HttpMethods.IsGet(context.Request.Method) || HttpMethods.IsHead(context.Request.Method))
+    {
+        var env = context.RequestServices.GetRequiredService<IWebHostEnvironment>();
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        context.Response.ContentType = "text/html; charset=utf-8";
+        await context.Response.SendFileAsync(Path.Combine(env.WebRootPath, "index.html"));
+    }
+});
+
 app.MapControllers();
-app.MapFallbackToFile("/bank/pay/{externalTxId}", "index.html");
-app.MapFallbackToFile("index.html");
 
 app.Run();
 

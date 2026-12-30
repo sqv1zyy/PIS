@@ -39,7 +39,7 @@ public interface IPatentRepository
 
     Task<IReadOnlyList<ApplicationDocument>> GetDocumentsByAppIdAsync(int appId, bool includeFileContent = false, CancellationToken ct = default);
     Task<ApplicationDocument?> GetDocumentByIdAsync(int docId, CancellationToken ct = default);
-    Task<bool> UpdateDocumentVerificationAsync(ApplicationDocument doc, CancellationToken ct = default);
+    Task<bool> UpdateDocumentVerificationIfAssignedAsync(ApplicationDocument doc, int appId, int officerId, CancellationToken ct = default);
 
     Task<IReadOnlyList<StatusHistory>> GetHistoryByAppIdAsync(int appId, CancellationToken ct = default);
     Task<IReadOnlyList<RevisionRequest>> GetRevisionRequestsByAppIdAsync(int appId, CancellationToken ct = default);
@@ -62,7 +62,7 @@ public interface IPatentRepository
 public interface IPaymentGatewayClient
 {
     Task<PaymentSessionInfo> CreatePaymentSessionAsync(int paymentId, decimal amount, int applicantId, CancellationToken ct = default);
-    Task<bool> CompleteSessionAsync(string externalTxId, bool approved, CancellationToken ct = default);
+    Task<BankCompletionResult> ProcessSessionAsync(string externalTxId, int applicantId, CancellationToken ct = default);
     Task<GatewaySessionInfo?> GetSessionInfoAsync(string externalTxId, CancellationToken ct = default);
     Task<GatewayReceiptResult> FetchReceiptAsync(string externalTxId, CancellationToken ct = default);
 }

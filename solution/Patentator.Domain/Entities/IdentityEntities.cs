@@ -30,17 +30,52 @@ public class Division
             return false;
         }
 
-        var cityMatch = cities.Any(city => ContainsWholeTerm(normalizedAddress, city));
-        if (!cityMatch)
+        var matchedCities = cities.Where(city => ContainsWholeTerm(normalizedAddress, city)).ToList();
+        var regions = SplitTokens(ServicedTerritory)
+            .Where(t => ContainsWholeTerm(t, "область") ||
+                        ContainsWholeTerm(t, "край") ||
+                        ContainsWholeTerm(t, "республика") ||
+                        ContainsWholeTerm(t, "округ"))
+            .ToList();
+        var regionMatch = regions.Any(r => ContainsWholeTerm(normalizedAddress, r));
+        if (matchedCities.Count == 0 && !regionMatch)
         {
             return false;
         }
 
-        if (normalizedAddress.Contains("район", StringComparison.Ordinal) ||
-            normalizedAddress.Contains(" р-н", StringComparison.Ordinal))
+        var hasDistrictMarker = Regex.IsMatch(
+            normalizedAddress,
+            @"(?<!\p{L})(?:район|р-н|р-он)(?!\p{L})",
+            RegexOptions.CultureInvariant);
+
+        if (hasDistrictMarker && matchedCities.Count > 0)
         {
-            var districts = SplitTokens(ServicedDistricts);
-            if (districts.Count > 0 && !districts.Any(district => ContainsWholeTerm(normalizedAddress, district)))
+            var rawDistricts = SplitTokens(ServicedDistricts);
+            var scopedDistricts = rawDistricts
+                .Where(d => d.Contains(':', StringComparison.Ordinal))
+                .Select(d =>
+                {
+                    var parts = d.Split(':', 2, StringSplitOptions.TrimEntries);
+                    return (City: parts[0], District: parts[1]);
+                })
+                .ToList();
+
+            if (scopedDistricts.Count > 0)
+            {
+                // Apply district check only for cities that actually define districts in DB.
+                var cityDistricts = scopedDistricts
+                    .Where(sd => matchedCities.Contains(sd.City, StringComparer.Ordinal))
+                    .Select(sd => sd.District)
+                    .ToList();
+
+                if (cityDistricts.Count > 0 &&
+                    !cityDistricts.Any(district => ContainsWholeTerm(normalizedAddress, district)))
+                {
+                    return false;
+                }
+            }
+            else if (rawDistricts.Count > 0 &&
+                     !rawDistricts.Any(district => ContainsWholeTerm(normalizedAddress, district)))
             {
                 return false;
             }

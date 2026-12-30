@@ -130,7 +130,7 @@ namespace Patentator.Infrastructure.Persistence.Migrations
                             PatentSeries = "72",
                             PatentTerritory = "Тюменская область",
                             ServicedCities = "Тюмень",
-                            ServicedDistricts = "Центральный, Калининский, Ленинский, Восточный",
+                            ServicedDistricts = "Тюмень:Центральный, Тюмень:Калининский, Тюмень:Ленинский, Тюмень:Восточный",
                             ServicedTerritory = "Тюмень, Центральный, Калининский, Ленинский, Восточный"
                         },
                         new
@@ -142,7 +142,7 @@ namespace Patentator.Infrastructure.Persistence.Migrations
                             PatentSeries = "72",
                             PatentTerritory = "Тюменская область",
                             ServicedCities = "Тюмень, Тобольск, Ишим, Ялуторовск",
-                            ServicedDistricts = "Центральный, Калининский, Ленинский, Восточный",
+                            ServicedDistricts = "Тюмень:Центральный, Тюмень:Калининский, Тюмень:Ленинский, Тюмень:Восточный",
                             ServicedTerritory = "Тюмень, Тюменская область, Тобольск, Ишим, Ялуторовск"
                         });
                 });
@@ -200,6 +200,10 @@ namespace Patentator.Infrastructure.Persistence.Migrations
                         .HasColumnName("receipt_number");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("ActiveApplicationId")
+                        .IsUnique()
+                        .HasFilter("\"active_application_id\" IS NOT NULL");
 
                     b.HasIndex("ApplicantId");
 
@@ -919,6 +923,11 @@ namespace Patentator.Infrastructure.Persistence.Migrations
 
             modelBuilder.Entity("Patentator.Domain.Entities.NdflPayment", b =>
                 {
+                    b.HasOne("Patentator.Domain.Entities.PatentApplication", null)
+                        .WithMany()
+                        .HasForeignKey("ActiveApplicationId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("Patentator.Domain.Entities.User", null)
                         .WithMany()
                         .HasForeignKey("ApplicantId")

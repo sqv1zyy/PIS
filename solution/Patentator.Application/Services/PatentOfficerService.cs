@@ -58,6 +58,9 @@ public class PatentOfficerService(IPatentRepository repo)
             return null;
         }
 
+        var patent = await repo.GetPatentByApplicationIdAsync(appId, ct);
+        var isPickedUp = patent is not null && patent.PickedUpAt.HasValue;
+        var canVerify = app.CurrentStatus == ApplicationStatus.UNDER_REVIEW && app.OfficerId == officerId;
         return new ApplicationCardView(
             app,
             applicant,
@@ -65,7 +68,12 @@ public class PatentOfficerService(IPatentRepository repo)
             await repo.GetDocumentsByAppIdAsync(appId, false, ct),
             await repo.GetHistoryByAppIdAsync(appId, ct),
             await repo.GetRevisionRequestsByAppIdAsync(appId, ct),
-            await repo.GetPatentByApplicationIdAsync(appId, ct));
+            patent,
+            CanStartReview: app.CurrentStatus == ApplicationStatus.SUBMITTED,
+            CanMakeDecision: canVerify,
+            CanVerifyDocuments: canVerify,
+            CanRecordPickup: app.CurrentStatus == ApplicationStatus.APPROVED && patent is not null && !isPickedUp,
+            IsPatentPickedUp: isPickedUp);
     }
 
     public async Task<ApplicationDocument?> GetDocumentForOfficerAsync(int officerId, int docId, CancellationToken ct = default)
@@ -104,9 +112,14 @@ public class PatentOfficerService(IPatentRepository repo)
     {
         var officer = await RequireOfficerDivisionAsync(officerId, ct);
         var app = await repo.GetByIdAsync(appId, ct);
-        if (app is null || app.DivisionId != officer.DivisionId!.Value)
+        if (app is null)
         {
-            return new ReviewResult(false, Message: "Заявление не найдено в вашем подразделении.", ErrorCode: "NOT_FOUND");
+            return new ReviewResult(false, Message: "Заявление не найдено.", ErrorCode: "NOT_FOUND");
+        }
+
+        if (app.DivisionId != officer.DivisionId!.Value)
+        {
+            return new ReviewResult(false, Message: "Заявление относится к другому подразделению.", ErrorCode: "FORBIDDEN");
         }
 
         ChangeBundle bundle;
@@ -138,16 +151,31 @@ public class PatentOfficerService(IPatentRepository repo)
         }
 
         var app = await repo.GetByIdAsync(doc.ApplicationId, ct);
-        if (app is null || app.DivisionId != officer.DivisionId!.Value)
+        if (app is null)
+        {
+            return new ReviewResult(false, Message: "Связанное заявление не найдено.", ErrorCode: "NOT_FOUND");
+        }
+
+        if (app.DivisionId != officer.DivisionId!.Value)
         {
             return new ReviewResult(false, Message: "Документ относится к другому подразделению.", ErrorCode: "FORBIDDEN");
         }
 
+        if (app.CurrentStatus != ApplicationStatus.UNDER_REVIEW)
+        {
+            return new ReviewResult(false, Message: "Проверять документы можно только для заявления на рассмотрении.", ErrorCode: "CONFLICT");
+        }
+
+        if (!app.OfficerId.HasValue || app.OfficerId.Value != officerId)
+        {
+            return new ReviewResult(false, Message: "Проверять документы может только назначенный инспектор.", ErrorCode: "FORBIDDEN");
+        }
+
         doc.MarkVerified(isVerified);
-        var updated = await repo.UpdateDocumentVerificationAsync(doc, ct);
+        var updated = await repo.UpdateDocumentVerificationIfAssignedAsync(doc, app.Id, officerId, ct);
         if (!updated)
         {
-            return new ReviewResult(false, Message: "Не удалось обновить статус документа.", ErrorCode: "INTERNAL");
+            return new ReviewResult(false, Message: "Статус или назначение заявления изменились; обновите карточку.", ErrorCode: "CONFLICT");
         }
 
         var msg = isVerified ? "Документ отмечен как проверенный." : "Отметка проверки снята.";
@@ -158,14 +186,29 @@ public class PatentOfficerService(IPatentRepository repo)
     {
         var officer = await RequireOfficerDivisionAsync(officerId, ct);
         var app = await repo.GetByIdAsync(appId, ct);
-        if (app is null || app.DivisionId != officer.DivisionId!.Value)
+        if (app is null)
         {
-            return new ReviewResult(false, Message: "Заявление не найдено в вашем подразделении.", ErrorCode: "NOT_FOUND");
+            return new ReviewResult(false, Message: "Заявление не найдено.", ErrorCode: "NOT_FOUND");
+        }
+
+        if (app.DivisionId != officer.DivisionId!.Value)
+        {
+            return new ReviewResult(false, Message: "Заявление относится к другому подразделению.", ErrorCode: "FORBIDDEN");
         }
 
         if (string.IsNullOrWhiteSpace(instructions))
         {
             return new ReviewResult(false, Message: "Укажите замечания для доработки.", ErrorCode: "VALIDATION");
+        }
+
+        if (app.CurrentStatus != ApplicationStatus.UNDER_REVIEW)
+        {
+            return new ReviewResult(false, Message: "Запросить доработку можно только на этапе рассмотрения.", ErrorCode: "CONFLICT");
+        }
+
+        if (!app.OfficerId.HasValue || app.OfficerId.Value != officerId)
+        {
+            return new ReviewResult(false, Message: "Решение может принять только назначенный инспектор.", ErrorCode: "FORBIDDEN");
         }
 
         ChangeBundle bundle;
@@ -195,9 +238,24 @@ public class PatentOfficerService(IPatentRepository repo)
     {
         var officer = await RequireOfficerDivisionAsync(officerId, ct);
         var app = await repo.GetByIdAsync(appId, ct);
-        if (app is null || app.DivisionId != officer.DivisionId!.Value)
+        if (app is null)
         {
-            return new DecisionResult(false, Message: "Заявление не найдено в вашем подразделении.", ErrorCode: "NOT_FOUND");
+            return new DecisionResult(false, Message: "Заявление не найдено.", ErrorCode: "NOT_FOUND");
+        }
+
+        if (app.DivisionId != officer.DivisionId!.Value)
+        {
+            return new DecisionResult(false, Message: "Заявление относится к другому подразделению.", ErrorCode: "FORBIDDEN");
+        }
+
+        if (app.CurrentStatus != ApplicationStatus.UNDER_REVIEW)
+        {
+            return new DecisionResult(false, Message: "Одобрить можно только заявление в статусе UNDER_REVIEW.", ErrorCode: "CONFLICT");
+        }
+
+        if (!app.OfficerId.HasValue || app.OfficerId.Value != officerId)
+        {
+            return new DecisionResult(false, Message: "Решение может принять только назначенный инспектор.", ErrorCode: "FORBIDDEN");
         }
 
         var applicant = await repo.FindApplicantByIdAsync(app.ApplicantId, ct);
@@ -260,14 +318,29 @@ public class PatentOfficerService(IPatentRepository repo)
     {
         var officer = await RequireOfficerDivisionAsync(officerId, ct);
         var app = await repo.GetByIdAsync(appId, ct);
-        if (app is null || app.DivisionId != officer.DivisionId!.Value)
+        if (app is null)
         {
-            return new DecisionResult(false, Message: "Заявление не найдено в вашем подразделении.", ErrorCode: "NOT_FOUND");
+            return new DecisionResult(false, Message: "Заявление не найдено.", ErrorCode: "NOT_FOUND");
+        }
+
+        if (app.DivisionId != officer.DivisionId!.Value)
+        {
+            return new DecisionResult(false, Message: "Заявление относится к другому подразделению.", ErrorCode: "FORBIDDEN");
         }
 
         if (string.IsNullOrWhiteSpace(reason))
         {
             return new DecisionResult(false, Message: "Укажите причину отказа.", ErrorCode: "VALIDATION");
+        }
+
+        if (app.CurrentStatus != ApplicationStatus.UNDER_REVIEW)
+        {
+            return new DecisionResult(false, Message: "Отклонить можно только заявление в статусе UNDER_REVIEW.", ErrorCode: "CONFLICT");
+        }
+
+        if (!app.OfficerId.HasValue || app.OfficerId.Value != officerId)
+        {
+            return new DecisionResult(false, Message: "Решение может принять только назначенный инспектор.", ErrorCode: "FORBIDDEN");
         }
 
         var payment = await repo.FindPaymentByIdAsync(app.NdflPaymentId, false, ct);

@@ -320,6 +320,7 @@ public class PatentApplication
         PassportNumber = command.UpdatedPassportNumber.Trim();
         SubmissionDeadline = deadlineInfo.DueDate;
         IsOverdue = deadlineInfo.IsOverdue;
+        DecisionComment = string.Empty;
         CurrentStatus = ApplicationStatus.SUBMITTED;
         UpdatedAt = now;
 

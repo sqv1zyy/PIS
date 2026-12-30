@@ -6,6 +6,27 @@ namespace Patentator.Application.Models;
 
 public class AuthenticationException(string message) : UnauthorizedAccessException(message);
 
+public class ConflictException(string message) : Exception(message);
+
+public enum BankSimulationMode
+{
+    Approve,
+    Decline
+}
+
+public sealed class BankGatewayOptions
+{
+    public BankSimulationMode Mode { get; set; } = BankSimulationMode.Approve;
+}
+
+public enum BankCompletionStatus
+{
+    Completed,
+    NotFound,
+    Forbidden,
+    AlreadyCompleted
+}
+
 public sealed record GatewaySessionInfo(
     string ExternalTxId,
     int PaymentId,
@@ -13,7 +34,27 @@ public sealed record GatewaySessionInfo(
     decimal Amount,
     PaymentStatus Status,
     string ReceiptNumber,
-    DateTime? PaidAt);
+    DateTime? PaidAt,
+    bool CanComplete = false);
+
+public sealed record BankCompletionResult(
+    BankCompletionStatus Status,
+    GatewaySessionInfo? Session = null);
+
+public sealed record PaymentItemView(
+    int Id,
+    int ApplicantId,
+    decimal Amount,
+    int PaidMonthsCount,
+    string ExternalTxId,
+    string ReceiptNumber,
+    string ReceiptFileUrl,
+    PaymentStatus PaymentStatus,
+    DateTime? PaymentDate,
+    int? ActiveApplicationId,
+    bool IsUsableForApplication,
+    bool CanPayInBank,
+    bool CanConfirmStatus);
 
 public sealed record RegisterProfileCommand(
     string Phone,
@@ -52,6 +93,9 @@ public sealed record AccessCheckView(
     int SubmissionDeadlineDays,
     int PickupDeadlineDays,
     bool HasUsablePayment,
+    bool CanInitiatePayment,
+    bool CanSubmitApplication,
+    IReadOnlyList<PaymentItemView> UsablePayments,
     IReadOnlyList<RequiredDocumentInfo> RequiredDocuments);
 
 public sealed record PaymentInitiationResult(
@@ -117,14 +161,21 @@ public sealed record ApplicationCardView(
     IReadOnlyList<ApplicationDocument> Documents,
     IReadOnlyList<StatusHistory> History,
     IReadOnlyList<RevisionRequest> RevisionRequests,
-    Patent? Patent = null);
+    Patent? Patent = null,
+    bool CanStartReview = false,
+    bool CanMakeDecision = false,
+    bool CanVerifyDocuments = false,
+    bool CanRecordPickup = false,
+    bool IsPatentPickedUp = false);
 
 public sealed record ApplicantApplicationItemView(
     PatentApplication Application,
     IReadOnlyList<ApplicationDocument> Documents,
     IReadOnlyList<StatusHistory> History,
     IReadOnlyList<RevisionRequest> RevisionRequests,
-    Patent? Patent = null);
+    Patent? Patent = null,
+    RevisionRequest? OpenRevisionRequest = null,
+    bool CanOpenRevision = false);
 
 public sealed record PatentDetailsView(
     Patent Patent,

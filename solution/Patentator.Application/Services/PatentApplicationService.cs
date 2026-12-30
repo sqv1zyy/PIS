@@ -19,6 +19,28 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
     public Task<IReadOnlyList<NdflPayment>> GetApplicantPaymentsAsync(int applicantId, CancellationToken ct = default) =>
         repo.GetPaymentsByApplicantIdAsync(applicantId, ct);
 
+    public async Task<IReadOnlyList<PaymentItemView>> GetApplicantPaymentViewsAsync(int applicantId, CancellationToken ct = default)
+    {
+        var payments = await repo.GetPaymentsByApplicantIdAsync(applicantId, ct);
+        return payments.Select(p => MapPaymentItemView(p, applicantId)).ToList();
+    }
+
+    private static PaymentItemView MapPaymentItemView(NdflPayment p, int applicantId) =>
+        new(
+            p.Id,
+            p.ApplicantId,
+            p.Amount,
+            p.PaidMonthsCount,
+            p.ExternalTxId,
+            p.ReceiptNumber,
+            p.ReceiptFileUrl,
+            p.PaymentStatus,
+            p.PaymentDate,
+            p.ActiveApplicationId,
+            p.IsAvailableForApplication(applicantId),
+            p.PaymentStatus == PaymentStatus.PENDING && !string.IsNullOrWhiteSpace(p.ExternalTxId),
+            p.PaymentStatus == PaymentStatus.PENDING);
+
     public Task<IReadOnlyList<RequiredDocumentInfo>> GetRulesRequiredDocumentsAsync(CancellationToken ct = default) =>
         repo.ListRequiredDocumentsAsync(ct);
 
@@ -55,6 +77,12 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
         return app is not null && app.ApplicantId == applicantId;
     }
 
+    public async Task<bool> ApplicationExistsAsync(int appId, CancellationToken ct = default) =>
+        await repo.GetByIdAsync(appId, ct) is not null;
+
+    public async Task<bool> PatentExistsAsync(int patentId, CancellationToken ct = default) =>
+        await repo.GetPatentByIdAsync(patentId, ct) is not null;
+
     public async Task<bool> DocumentExistsAsync(int docId, CancellationToken ct = default) =>
         await repo.GetDocumentByIdAsync(docId, ct) is not null;
 
@@ -67,9 +95,10 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
         var policy = new PatentRulesPolicy(config);
         var eligibility = policy.CheckEligibility(profile);
         var today = currentDate ?? DateOnly.FromDateTime(DateTime.UtcNow);
-        var deadline = policy.CalculateDeadline(profile.EntryDate, today);
-        var payments = await repo.GetPaymentsByApplicantIdAsync(applicantId, ct);
-        var hasUsable = payments.Any(p => p.IsAvailableForApplication(applicantId));
+        var deadline = policy.CalculateDeadlineForUser(profile, today);
+        var paymentViews = await GetApplicantPaymentViewsAsync(applicantId, ct);
+        var usablePayments = paymentViews.Where(p => p.IsUsableForApplication).ToList();
+        var hasUsable = usablePayments.Count > 0;
         var requiredDocs = await repo.ListRequiredDocumentsAsync(ct);
 
         return new AccessCheckView(
@@ -81,6 +110,9 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
             config.SubmissionDeadlineDays,
             config.PickupDeadlineDays,
             hasUsable,
+            eligibility.IsApplicable,
+            eligibility.IsApplicable && hasUsable,
+            usablePayments,
             requiredDocs);
     }
 
@@ -132,9 +164,14 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
         CancellationToken ct = default)
     {
         var payment = await repo.FindPaymentByIdAsync(paymentId, includeReceiptContent: false, ct);
-        if (payment is null || payment.ApplicantId != applicantId)
+        if (payment is null)
         {
             return new PaymentRegistrationResult(false, ErrorMessage: "Платеж не найден.", ErrorCode: "NOT_FOUND");
+        }
+
+        if (payment.ApplicantId != applicantId)
+        {
+            return new PaymentRegistrationResult(false, ErrorMessage: "Доступ к платежу запрещен.", ErrorCode: "FORBIDDEN");
         }
 
         if (payment.PaymentStatus == PaymentStatus.CONFIRMED)
@@ -155,6 +192,21 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
         var receipt = await gateway.FetchReceiptAsync(payment.ExternalTxId, ct);
         if (receipt.IsPaid && receipt.Status == PaymentStatus.CONFIRMED)
         {
+            var existingByTx = await repo.FindPaymentByExternalTxIdAsync(payment.ExternalTxId, ct);
+            if (existingByTx is not null && existingByTx.Id != payment.Id)
+            {
+                return new PaymentRegistrationResult(false, ErrorMessage: "Банковская операция уже привязана к другому платежу.", ErrorCode: "CONFLICT");
+            }
+
+            if (!string.IsNullOrWhiteSpace(receipt.ReceiptNumber))
+            {
+                var existingByReceipt = await repo.FindPaymentByReceiptNumberAsync(receipt.ReceiptNumber, ct);
+                if (existingByReceipt is not null && existingByReceipt.Id != payment.Id)
+                {
+                    return new PaymentRegistrationResult(false, ErrorMessage: "Квитанция с таким номером уже зарегистрирована.", ErrorCode: "CONFLICT");
+                }
+            }
+
             payment.MarkConfirmed(
                 receipt.ReceiptNumber,
                 receipt.ReceiptFileUrl,
@@ -235,7 +287,7 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
             return new SubmitResult(false, ErrorMessage: string.Join("; ", validation.FieldErrors), ErrorCode: "VALIDATION");
         }
 
-        var deadlineInfo = policy.CalculateDeadline(profile.EntryDate, today);
+        var deadlineInfo = policy.CalculateDeadlineForUser(profile, today);
         var now = DateTime.UtcNow;
         var bundle = PatentApplication.CreateSubmitted(applicantId, command, division, payment, deadlineInfo, now);
 
@@ -274,9 +326,14 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
         CancellationToken ct = default)
     {
         var app = await repo.GetByIdAsync(command.ApplicationId, ct);
-        if (app is null || app.ApplicantId != applicantId)
+        if (app is null)
         {
-            return new SubmitResult(false, ErrorMessage: "Заявление не найдено или недоступно.", ErrorCode: "NOT_FOUND");
+            return new SubmitResult(false, ErrorMessage: "Заявление не найдено.", ErrorCode: "NOT_FOUND");
+        }
+
+        if (app.ApplicantId != applicantId)
+        {
+            return new SubmitResult(false, ErrorMessage: "Доступ к заявлению запрещен.", ErrorCode: "FORBIDDEN");
         }
 
         if (app.CurrentStatus != ApplicationStatus.NEEDS_REVISION)
@@ -285,9 +342,15 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
         }
 
         var today = currentDate ?? DateOnly.FromDateTime(DateTime.UtcNow);
+        var referenceDate = DateOnly.FromDateTime(app.SubmittedAt);
         if (command.UpdatedEntryDate > today)
         {
             return new SubmitResult(false, ErrorMessage: "Дата въезда не может быть позже текущей даты.", ErrorCode: "VALIDATION");
+        }
+
+        if (command.UpdatedEntryDate > referenceDate)
+        {
+            return new SubmitResult(false, ErrorMessage: "Дата въезда не может быть позже даты первоначальной подачи заявления.", ErrorCode: "VALIDATION");
         }
 
         var division = await repo.FindDivisionByIdAsync(command.UpdatedDivisionId, ct);
@@ -300,7 +363,7 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
         var policy = new PatentRulesPolicy(config);
         var validator = new ApplicationValidator(config);
 
-        var validation = validator.ValidateRevision(command, division, today);
+        var validation = validator.ValidateRevision(command, division, today, referenceDate);
         if (!validation.IsValid)
         {
             return new SubmitResult(false, ErrorMessage: string.Join("; ", validation.FieldErrors), ErrorCode: "VALIDATION");
@@ -317,7 +380,6 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
             return new SubmitResult(false, ErrorMessage: "Указанный запрос на доработку не найден или уже закрыт.", ErrorCode: "CONFLICT");
         }
 
-        var referenceDate = DateOnly.FromDateTime(app.SubmittedAt);
         var deadlineInfo = policy.CalculateDeadline(command.UpdatedEntryDate, referenceDate);
         var bundle = app.ResubmitWithRevision(targetRevision, command, division, deadlineInfo, DateTime.UtcNow);
 
@@ -349,8 +411,10 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
             var docs = await repo.GetDocumentsByAppIdAsync(app.Id, false, ct);
             var history = await repo.GetHistoryByAppIdAsync(app.Id, ct);
             var revisions = await repo.GetRevisionRequestsByAppIdAsync(app.Id, ct);
+            var openRevision = revisions.FirstOrDefault(r => !r.IsResolved);
+            var canOpenRevision = app.CurrentStatus == ApplicationStatus.NEEDS_REVISION && openRevision is not null;
             var patent = await repo.GetPatentByApplicationIdAsync(app.Id, ct);
-            items.Add(new ApplicantApplicationItemView(app, docs, history, revisions, patent));
+            items.Add(new ApplicantApplicationItemView(app, docs, history, revisions, patent, openRevision, canOpenRevision));
         }
 
         return items;
@@ -371,6 +435,7 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
             return null;
         }
 
+        var patent = await repo.GetPatentByApplicationIdAsync(appId, ct);
         return new ApplicationCardView(
             app,
             profile,
@@ -378,7 +443,11 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
             await repo.GetDocumentsByAppIdAsync(appId, false, ct),
             await repo.GetHistoryByAppIdAsync(appId, ct),
             await repo.GetRevisionRequestsByAppIdAsync(appId, ct),
-            await repo.GetPatentByApplicationIdAsync(appId, ct));
+            patent,
+            CanStartReview: false,
+            CanMakeDecision: false,
+            CanRecordPickup: false,
+            IsPatentPickedUp: patent is not null && patent.PickedUpAt.HasValue);
     }
 
     public async Task<IReadOnlyList<StatusHistory>?> GetApplicationHistoryAsync(
@@ -430,9 +499,14 @@ public class PatentApplicationService(IPatentRepository repo, IPaymentGatewayCli
     public async Task<TypoResult> ReportTypoAsync(int applicantId, ReportTypoCommand command, CancellationToken ct = default)
     {
         var patent = await repo.GetPatentByIdAsync(command.PatentId, ct);
-        if (patent is null || patent.ApplicantId != applicantId)
+        if (patent is null)
         {
-            return new TypoResult(false, Message: "Патент не найден или недоступен.", ErrorCode: "NOT_FOUND");
+            return new TypoResult(false, Message: "Патент не найден.", ErrorCode: "NOT_FOUND");
+        }
+
+        if (patent.ApplicantId != applicantId)
+        {
+            return new TypoResult(false, Message: "Доступ к патенту запрещен.", ErrorCode: "FORBIDDEN");
         }
 
         var allowed = new Dictionary<string, string>(StringComparer.Ordinal)

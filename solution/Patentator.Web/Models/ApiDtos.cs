@@ -49,12 +49,6 @@ public sealed class InitiatePaymentDto
     public int? PaidMonthsCount { get; set; }
 }
 
-public sealed class BankCompletionDto
-{
-    [Required]
-    public bool? Approved { get; set; }
-}
-
 public sealed class DocumentUploadDto
 {
     [Required]

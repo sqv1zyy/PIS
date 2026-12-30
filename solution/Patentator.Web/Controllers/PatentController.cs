@@ -62,7 +62,7 @@ public class PatentController(
             return ApiControllerHelper.AuthFailureResult(auth);
         }
 
-        return Ok(await appService.GetApplicantPaymentsAsync(auth.UserId.Value, ct));
+        return Ok(await appService.GetApplicantPaymentViewsAsync(auth.UserId.Value, ct));
     }
 
     [HttpPost("/api/applicant/payments")]
@@ -151,9 +151,15 @@ public class PatentController(
         }
 
         var card = await appService.GetApplicationCardAsync(auth.UserId.Value, appId, ct);
-        return card is null
-            ? StatusCode(StatusCodes.Status403Forbidden, new { error = "Заявление не найдено или недоступно." })
-            : Ok(card);
+        if (card is null)
+        {
+            var exists = await appService.ApplicationExistsAsync(appId, ct);
+            return exists
+                ? StatusCode(StatusCodes.Status403Forbidden, new { error = "Доступ к заявлению запрещен." })
+                : NotFound(new { error = "Заявление не найдено." });
+        }
+
+        return Ok(card);
     }
 
     [HttpGet("/api/applicant/applications/{appId:int}/revision-request")]
@@ -169,7 +175,10 @@ public class PatentController(
         var appExistsForUser = await appService.ApplicantOwnsApplicationAsync(auth.UserId.Value, appId, ct);
         if (!appExistsForUser)
         {
-            return StatusCode(StatusCodes.Status403Forbidden, new { error = "Заявление не найдено или недоступно." });
+            var exists = await appService.ApplicationExistsAsync(appId, ct);
+            return exists
+                ? StatusCode(StatusCodes.Status403Forbidden, new { error = "Доступ к заявлению запрещен." })
+                : NotFound(new { error = "Заявление не найдено." });
         }
 
         var rev = await appService.GetOpenRevisionRequestAsync(auth.UserId.Value, appId, ct);
@@ -187,9 +196,15 @@ public class PatentController(
         }
 
         var history = await appService.GetApplicationHistoryAsync(auth.UserId.Value, appId, ct);
-        return history is null
-            ? StatusCode(StatusCodes.Status403Forbidden, new { error = "Заявление не найдено или недоступно." })
-            : Ok(history);
+        if (history is null)
+        {
+            var exists = await appService.ApplicationExistsAsync(appId, ct);
+            return exists
+                ? StatusCode(StatusCodes.Status403Forbidden, new { error = "Доступ к заявлению запрещен." })
+                : NotFound(new { error = "Заявление не найдено." });
+        }
+
+        return Ok(history);
     }
 
     [HttpPost("/api/applicant/applications")]
@@ -250,7 +265,7 @@ public class PatentController(
 
         var res = await appService.SubmitRevisionAsync(auth.UserId.Value, cmd, ct: ct);
         return res.IsSuccess
-            ? Ok(res)
+            ? StatusCode(StatusCodes.Status201Created, res)
             : StatusCode(ApiControllerHelper.StatusCodeFromError(res.ErrorCode), res);
     }
 
@@ -289,9 +304,15 @@ public class PatentController(
         }
 
         var details = await appService.GetPatentDetailsAsync(auth.UserId.Value, patentId, ct);
-        return details is null
-            ? StatusCode(StatusCodes.Status403Forbidden, new { error = "Патент не найден или недоступен." })
-            : Ok(details);
+        if (details is null)
+        {
+            var exists = await appService.PatentExistsAsync(patentId, ct);
+            return exists
+                ? StatusCode(StatusCodes.Status403Forbidden, new { error = "Доступ к патенту запрещен." })
+                : NotFound(new { error = "Патент не найден." });
+        }
+
+        return Ok(details);
     }
 
     [HttpPost("/api/applicant/typos")]
@@ -342,7 +363,8 @@ public class PatentController(
             ? resolved
             : "application/octet-stream";
 
-        Response.Headers.ContentDisposition = $"inline; filename*=UTF-8''{Uri.EscapeDataString(doc.FileName)}";
+        Response.Headers.XContentTypeOptions = "nosniff";
+        Response.Headers.ContentDisposition = $"attachment; filename*=UTF-8''{Uri.EscapeDataString(doc.FileName)}";
         return File(doc.FileContent, contentType);
     }
 }

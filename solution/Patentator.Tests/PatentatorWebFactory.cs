@@ -4,7 +4,8 @@ using Microsoft.Extensions.Configuration;
 
 namespace Patentator.Tests;
 
-public sealed class PatentatorWebFactory : WebApplicationFactory<Program>, IAsyncDisposable
+public sealed class PatentatorWebFactory(IDictionary<string, string?>? extraSettings = null)
+    : WebApplicationFactory<Program>, IAsyncDisposable
 {
     public string DbPath { get; } = Path.Combine(
         Path.GetTempPath(),
@@ -14,10 +15,18 @@ public sealed class PatentatorWebFactory : WebApplicationFactory<Program>, IAsyn
     {
         builder.ConfigureAppConfiguration((_, config) =>
         {
-            config.AddInMemoryCollection(new Dictionary<string, string?>
+            var settings = new Dictionary<string, string?>
             {
                 ["ConnectionStrings:DefaultConnection"] = $"Data Source={DbPath}"
-            });
+            };
+            if (extraSettings is not null)
+            {
+                foreach (var kv in extraSettings)
+                {
+                    settings[kv.Key] = kv.Value;
+                }
+            }
+            config.AddInMemoryCollection(settings);
         });
     }
 
